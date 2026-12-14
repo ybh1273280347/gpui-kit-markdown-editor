@@ -1,6 +1,53 @@
-use gpui::{Hsla, Pixels};
+use gpui::{Div, FontWeight, Hsla, ParentElement as _, Pixels, SharedString, Styled as _, div, px};
 
-use gpui_kit::base::SemanticThemeTokens;
+use gpui_kit::base::{SemanticThemeTokens, Theme, text::editor_host::RenderContext};
+
+pub(crate) fn markdown_render_context(cx: &gpui::App) -> RenderContext {
+    let context = RenderContext::from_app(cx);
+    let accent = Theme::global(cx).tokens.colors.primary;
+    let style = context.style().clone().with_link(accent).with_link_hover(accent);
+    context.with_style(style)
+}
+
+/// Presentation for a `[!name]` / `[!name]-` / `[!name]+` callout block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalloutStyle {
+    pub name: SharedString,
+    pub title: SharedString,
+    pub color: Hsla,
+}
+
+/// Shared callout outer frame used by both `[!name]` and foldable `[!name]-`/`[!name]+`.
+pub fn callout_container(color: Hsla) -> Div {
+    div()
+        .relative()
+        .overflow_hidden()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(color.opacity(0.22))
+        .bg(color.opacity(0.06))
+        .pl(px(16.))
+        .pr(px(14.))
+        .py(px(10.))
+        .child(
+            div()
+                .absolute()
+                .left(px(5.))
+                .top(px(8.))
+                .bottom(px(8.))
+                .w(px(3.))
+                .rounded_full()
+                .bg(color),
+        )
+}
+
+/// Shared callout badge header used by both `[!name]` and foldable `[!name]-`/`[!name]+`.
+pub fn callout_header(title: SharedString, color: Hsla) -> Div {
+    div()
+        .text_color(color)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title)
+}
 
 /// Presentation seam for [`super::BlockEditor`]. Private fields, `with_*`
 /// setters and readers (ARCHITECTURE.md invariant 12). Unset colours are

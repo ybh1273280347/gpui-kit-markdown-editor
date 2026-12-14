@@ -8,15 +8,15 @@ links, and bold/italic/strike/inline-code marks. It has cross-block selection,
 IME, undo/redo, input rules (`# `, `- `, ```` ``` ````), copy/paste as Markdown,
 and culling of off-screen blocks.
 
-<img width="880" height="846" alt="image" src="https://github.com/user-attachments/assets/6ad93024-a81e-4df3-b2b4-df141f915dca" />
+<img width="826" height="418" alt="image" src="https://github.com/user-attachments/assets/27ca3783-93b6-4acb-a17e-8a111606d44b" />
 
 
 ## Usage
 
 ```toml
 [dependencies]
-gpui-kit = "0.13"
-gpui-kit-markdown-editor = "0.6.0"
+gpui-kit = "0.9"
+gpui-kit-markdown-editor = { git = "https://github.com/wabzqem/gpui-kit-markdown-editor" }
 ```
 
 The library is imported as `markdown_editor`. The editor uses GPUI through
@@ -71,7 +71,7 @@ fn main() {
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Notes::new(window, cx))
         })
-        .detach_and_log_err(cx);
+        .expect("failed to open window");
     });
 }
 ```
@@ -121,24 +121,7 @@ blocks; gpui-kit only highlights when one is on:
 | `syntect` (default) | About 200 languages, no syntax tree |
 | `tree-sitter` | Tree-sitter highlighting (takes precedence if both are on) |
 
-The editor defaults to upstream GPUI (`gpui-pre`) and `syntect`. To use
-upstream GPUI without highlighting, disable the editor's default features
-and enable `gpui-pre` explicitly.
-
-For a GPUI Fast-only desktop build, disable defaults on both the editor
-and any direct `gpui-kit` dependencies in the app. For example, with Tree-sitter:
-
-```toml
-[dependencies]
-gpui-kit = { version = "0.13", default-features = false }
-gpui-kit-markdown-editor = { version = "0.6.0", default-features = false, features = ["gpui-fast", "tree-sitter"] }
-```
-
-Use `syntect` instead if you prefer the lighter highlighter, or omit both
-highlighting features. The editor's `gpui-fast` feature forwards to
-`gpui-kit/gpui-fast`; if your app enables it directly on Kit, the editor
-forward is optional. Cargo features are additive: any dependency that
-still enables `gpui-pre` can bring upstream GPUI into the build.
+Disable default features to build without highlighting.
 
 Keys (Cmd instead of Ctrl on macOS): Enter, Backspace/Delete, arrows,
 Home/End, Ctrl+Home/End (document start/end), Shift to select, Ctrl+A,
@@ -177,6 +160,11 @@ step (separate from plain Backspace/Delete); a line delete is its own.
 
 ## Known limitations
 
+- Copying across blocks writes Markdown and pastes back as blocks (headings,
+  lists, quotes, code, tables, tasks, marks). A table the selection touches is
+  copied whole, and a selection starting inside a nested list lifts the nested
+  items out instead of copying an empty parent item. Pasting a list directly
+  after another list joins them.
 - Empty paragraphs have no Markdown form and disappear on save; list
   tightness can change once on the first save, after which output is stable.
 - A `BlockEditor` is as tall as its text. Give it `min_h_full()` (and padding
@@ -188,6 +176,10 @@ step (separate from plain Backspace/Delete); a line delete is its own.
   and long tables are laid out in full.
 - No `source_offset` mapping, no pluggable input-rule registry, and events
   carry no change summaries yet.
+- Developed and tested on Linux (under a virtual display). macOS and Windows
+  key bindings and IME are implemented but unverified here.
+- Bold text only looks bold if the theme font has a bold face (the same as
+  gpui-kit's own `TextView`).
 
 ## Build and run
 

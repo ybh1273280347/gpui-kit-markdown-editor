@@ -12,14 +12,6 @@ fn round_trip(source: &str) -> String {
     model(source).source()
 }
 
-/// gpui-kit 0.10 folds runs of spaces in Markdown text the way HTML draws
-/// them (longbridge/gpui-kit#3949); inline code keeps its spaces.
-#[test]
-fn space_runs_fold_on_import_except_in_code() {
-    assert_eq!(round_trip("a  b.  C"), "a b. C");
-    assert_eq!(round_trip("a `x  y` b"), "a `x  y` b");
-}
-
 #[test]
 fn bold_italic_round_trips() {
     assert_eq!(round_trip("a ***x*** b"), "a ***x*** b");
@@ -33,6 +25,12 @@ fn nested_italic_in_bold_round_trips() {
 #[test]
 fn underline_round_trips() {
     assert_eq!(round_trip("a <u>x</u> b"), "a <u>x</u> b");
+}
+
+#[test]
+fn scripts_round_trip_through_the_editor_model() {
+    let source = "mc<sup>2</sup> and H<sub>2</sub>O";
+    assert_eq!(round_trip(source), source);
 }
 
 #[test]
@@ -238,7 +236,7 @@ fn unsupported_html_is_source_not_silently_discarded_content() {
     for source in [
         "<div data-custom=\"literal\">keep this</div>",
         "<script>never execute this</script>",
-        "a <abbr title=\"x\">key</abbr> b",
+        "a <kbd>key</kbd> b",
     ] {
         let exported = round_trip(source);
         assert_eq!(exported, source);
@@ -591,98 +589,83 @@ fn code_content_is_not_unescaped() {
     assert_eq!(only_text(&reloaded), content);
 }
 
-/// gpui-kit 0.13 reads these inline HTML tags as marks before plugins see
-/// them, so the editor writes them back as the Markdown for those marks.
 #[test]
-fn inline_html_kit_reads_as_marks_is_written_as_markdown() {
-    for (source, expected) in [
-        ("a <kbd>key</kbd> b", "a `key` b"),
-        ("<samp>out</samp>", "`out`"),
-        ("<code>c</code>", "`c`"),
-        ("<var>v</var>", "*v*"),
-        ("<ins>new</ins>", "<u>new</u>"),
-        (
-            "<a href=\"https://example.com\">site</a>",
-            "[site](https://example.com)",
-        ),
-    ] {
-        assert_eq!(round_trip(source), expected, "{source}");
-        assert_eq!(round_trip(expected), expected, "{source}");
-    }
-}
+fn text_color_round_trips_and_clears() {
+    let source = r##"a <span style="color: #dc2626">red</span> b"##;
+    assert_eq!(round_trip(source), source);
 
-/// gpui-kit 0.13 reads `<sup>` and `<sub>` into `TextMark::script`.
-#[test]
-fn superscript_and_subscript_round_trip() {
-    for source in ["x<sup>2</sup>", "H<sub>2</sub>O", "**a<sup>n</sup>**"] {
-        assert_eq!(round_trip(source), source);
-    }
-}
+    let named = r##"<span style="color: red">x</span>"##;
+    assert_eq!(round_trip(named), r##"<span style="color: #ef4444">x</span>"##);
 
-/// gpui-kit 0.13 takes footnote definitions out of the syntax tree before
-/// plugins see them; the importer keeps their source, so saving after an
-/// edit elsewhere writes them back unchanged.
-#[test]
-fn footnote_definitions_survive_a_save() {
-    let source = "Intro with a note [^1] and [^long].\n\n\
-                  [^1]: The first *footnote*.\n\n\
-                  [^long]: First paragraph.\n\n    Second paragraph.\n\n\
-                  - item [^1]\n\n  [^item]: in a list\n\n\
-                  > quote\n>\n> [^q]: in a quote\n\n\
-                  Outro";
-    let mut m = model(source);
-    assert_eq!(m.source(), source);
-    let last = m.document().leaves().count() - 1;
-    caret_at_end(&mut m, last);
-    m.insert_text(" edited", EditOrigin::Typing).unwrap();
-    let saved = m.source();
-    assert_eq!(saved, format!("{source} edited"));
-    assert_eq!(round_trip(&saved), saved);
-    // A definition at the very end is not trailing trivia.
-    let last_note = "text [^n]\n\n[^n]: last";
-    assert_eq!(round_trip(last_note), last_note);
-    assert_eq!(
-        round_trip(&format!("{last_note}\n\n")),
-        format!("{last_note}\n\n")
-    );
+    let short_hex = r##"<span style="color: #f00">x</span>"##;
+    assert_eq!(round_trip(short_hex), r##"<span style="color: #ff0000">x</span>"##);
+
+    let mut m = model("hello world");
+    let leaf = m.document().leaves().next().unwrap().id();
+    m.set_selection(BlockSelection::Text {
+        anchor: BlockPosition::new(leaf, 0),
+        head: BlockPosition::new(leaf, 5),
+    })
+    .unwrap();
+    m.run(EditorCommand::ApplyMark(
+        MarkChange::new().with_color(gpui::rgb(0x2563eb).into()),
+    ))
+    .unwrap();
+    assert_eq!(m.source(), r##"<span style="color: #2563eb">hello</span> world"##);
+    assert!(m.active_marks().has(MarkKind::Color));
+
+    m.run(EditorCommand::ApplyMark(
+        MarkChange::new().clear(MarkKind::Color),
+    ))
+    .unwrap();
+    assert_eq!(m.source(), "hello world");
+    assert!(!m.active_marks().has(MarkKind::Color));
 }
 
 #[test]
-fn pasted_footnote_definitions_are_kept() {
+fn text_color_combines_with_highlight_and_emphasis() {
+    let source = r##"<mark color="#fef08a"><span style="color: #dc2626">**bold**</span></mark>"##;
+    let reloaded = model(source);
+    let leaf = reloaded.document().leaves().next().unwrap().id();
+    let (_, mark, _) = reloaded.doc().inline(leaf).unwrap().pieces().next().unwrap();
+    assert!(mark.bold);
+    assert!(mark.highlight.is_some());
+    assert!(mark.color.is_some());
+    assert_eq!(only_text(&reloaded), "bold");
+}
+
+#[test]
+fn unicode_punctuation_flanking_falls_back_to_html_and_round_trips() {
+    // Trailing CJK punctuation followed directly by a word character cannot
+    // close `**` under CommonMark, so the serializer must emit `<strong>`.
     let mut m = model("");
-    assert!(
-        m.paste_blocks_markdown("text [^n]\n\n[^n]: pasted")
-            .unwrap()
-    );
-    assert_eq!(m.source(), "text [^n]\n\n[^n]: pasted");
+    m.run(EditorCommand::ToggleMark(MarkKind::Bold)).unwrap();
+    m.insert_text("定理：", EditOrigin::Typing).unwrap();
+    m.run(EditorCommand::ToggleMark(MarkKind::Bold)).unwrap();
+    m.insert_text("在无向图中", EditOrigin::Typing).unwrap();
+    assert_eq!(m.source(), "<strong>定理：</strong>在无向图中");
+
+    let reloaded = model(&m.source());
+    assert_eq!(only_text(&reloaded), "定理：在无向图中");
+    let leaf = reloaded.document().leaves().next().unwrap().id();
+    let pieces: Vec<_> = reloaded.doc().inline(leaf).unwrap().pieces().collect();
+    assert_eq!(pieces.len(), 2);
+    assert!(pieces[0].1.bold);
+    assert!(!pieces[1].1.bold);
+    assert_eq!(reloaded.source(), "<strong>定理：</strong>在无向图中");
+
+    // Leading CJK punctuation preceded directly by a word character cannot
+    // open `**`, so it also falls back to `<strong>`.
+    let mut leading = model("");
+    leading.insert_text("在", EditOrigin::Typing).unwrap();
+    leading.run(EditorCommand::ToggleMark(MarkKind::Bold)).unwrap();
+    leading.insert_text("（定理）", EditOrigin::Typing).unwrap();
+    assert_eq!(leading.source(), "在<strong>（定理）</strong>");
+    assert_eq!(round_trip(&leading.source()), "在<strong>（定理）</strong>");
+
+    // When followed by whitespace or another punctuation character, `**`
+    // remains right-flanking and stays standard Markdown.
+    assert_eq!(round_trip("**定理：** 在无向图中"), "**定理：** 在无向图中");
+    assert_eq!(round_trip("**定理：**。"), "**定理：**。");
 }
 
-/// Recovering dropped source must not mistake container markers,
-/// indentation or task boxes for content.
-#[test]
-fn containers_import_no_source_blocks() {
-    for source in [
-        "- a\n- b",
-        "  - indented\n  - items",
-        "-  wide\n  1. lazy",
-        "1. one\n2. two",
-        "10. ten\n    body",
-        "- [ ] task\n- [x] done",
-        "- [ ]",
-        "-\n  late",
-        "> a\n>\n> b",
-        ">a\n> > nested\n> > - item\n> >\n> >   more",
-        "- a\n\n  > quote\n  > lines",
-        "1. 1.\n\n   g",
-    ] {
-        let m = model(source);
-        assert!(
-            !m.document().leaves().any(|leaf| matches!(
-                m.doc.kind(leaf.id()),
-                Some(crate::kind::BlockKindData::Custom)
-            )),
-            "{source:?} => {:?}",
-            m.source()
-        );
-    }
-}

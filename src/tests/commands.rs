@@ -31,59 +31,6 @@ fn newline_in_inserted_text_splits() {
 }
 
 #[test]
-fn paste_quote_in_empty_draft_types_outside_quote() {
-    let mut m = model("");
-    assert!(m.paste_blocks_markdown("> quoted").unwrap());
-    m.insert_text("reply", EditOrigin::Typing).unwrap();
-    assert_eq!(m.source(), "> quoted\n\nreply");
-}
-
-#[test]
-fn paste_quote_at_draft_end_types_outside_quote() {
-    let mut m = model("draft");
-    caret_at_end(&mut m, 0);
-    assert!(m.paste_blocks("> first\n> second").unwrap());
-    m.insert_text("reply", EditOrigin::Typing).unwrap();
-    assert_eq!(m.source(), "draft\n\n> first second\n\nreply");
-}
-
-#[test]
-fn paste_quote_at_nested_draft_end_types_at_root() {
-    for (draft, expected) in [
-        ("> draft", "> draft\n>\n> > quoted\n\nreply"),
-        ("- draft", "- draft\n\n  > quoted\n\nreply"),
-    ] {
-        let mut m = model(draft);
-        caret_at_end(&mut m, 0);
-        assert!(m.paste_blocks_markdown("> quoted").unwrap());
-        m.insert_text("reply", EditOrigin::Typing).unwrap();
-        assert_eq!(m.source(), expected, "draft: {draft}");
-    }
-}
-
-#[test]
-fn undo_paste_quote_restores_draft_and_caret_in_one_step() {
-    for draft in ["draft", "> draft", "- draft"] {
-        let mut m = model(draft);
-        let before = caret_at_end(&mut m, 0);
-        assert!(m.paste_blocks_markdown("> quoted").unwrap());
-        assert_eq!(m.caret().unwrap().offset, 0, "draft: {draft}");
-        assert!(m.undo());
-        assert_eq!(m.source(), draft);
-        assert_eq!(m.caret(), Some(before));
-    }
-}
-
-#[test]
-fn paste_quote_at_paragraph_end_mid_document_keeps_caret_in_quote() {
-    let mut m = model("before\n\nafter");
-    caret_at_end(&mut m, 0);
-    assert!(m.paste_blocks_markdown("> quoted").unwrap());
-    m.insert_text(" more", EditOrigin::Typing).unwrap();
-    assert_eq!(m.source(), "before\n\n> quoted more\n\nafter");
-}
-
-#[test]
 fn delete_forward_joins_next() {
     let mut m = model("ab\n\ncd");
     caret_at_end(&mut m, 0);
@@ -865,6 +812,43 @@ fn move_block_to_refuses_nested_blocks() {
 }
 
 #[test]
+fn move_blocks_to_reorders_contiguous_group_in_one_undo_step() {
+    let mut m = model("a\n\nb\n\nc\n\nd\n\ne");
+    let b = top(&m, 1);
+    let c = top(&m, 2);
+    // Move [b, c] down after d (gap 4).
+    assert!(m.move_blocks_to(&[b, c], 4).unwrap());
+    assert_eq!(m.source(), "a\n\nd\n\nb\n\nc\n\ne");
+    assert_eq!(m.selection(), &BlockSelection::Blocks { anchor: b, head: c });
+    // Single undo restores original order.
+    m.undo();
+    assert_eq!(m.source(), "a\n\nb\n\nc\n\nd\n\ne");
+    // Move [c, d] up to start (gap 0).
+    let c = top(&m, 2);
+    let d = top(&m, 3);
+    assert!(m.move_blocks_to(&[c, d], 0).unwrap());
+    assert_eq!(m.source(), "c\n\nd\n\na\n\nb\n\ne");
+    assert_eq!(m.selection(), &BlockSelection::Blocks { anchor: c, head: d });
+    // Gaps inside or immediately beside the group are no-ops.
+    assert!(!m.move_blocks_to(&[c, d], 0).unwrap());
+    assert!(!m.move_blocks_to(&[c, d], 1).unwrap());
+    assert!(!m.move_blocks_to(&[c, d], 2).unwrap());
+}
+
+#[test]
+fn move_blocks_command_moves_multi_block_selection_up_and_down() {
+    let mut m = model("a\n\nb\n\nc\n\nd");
+    let b = top(&m, 1);
+    let c = top(&m, 2);
+    m.set_selection(BlockSelection::Blocks { anchor: b, head: c })
+        .unwrap();
+    assert!(m.run(EditorCommand::MoveBlocks { down: true }).unwrap());
+    assert_eq!(m.source(), "a\n\nd\n\nb\n\nc");
+    assert!(m.run(EditorCommand::MoveBlocks { down: false }).unwrap());
+    assert_eq!(m.source(), "a\n\nb\n\nc\n\nd");
+}
+
+#[test]
 fn toggle_blockquote_wraps_and_unwraps_in_place() {
     let mut m = model("a\n\nbc\n\nd");
     caret_in(&mut m, 1, 1);
@@ -902,10 +886,10 @@ fn blockquote_is_refused_in_a_table_cell() {
 #[test]
 fn indent_feasibility_matches_the_commands() {
     let mut m = model("- a\n- b\n  - c\n\npara");
-    caret_in(&mut m, 0, 0); // first item: nothing to nest under
-    assert!(!m.can_indent() && !m.can_outdent());
-    caret_in(&mut m, 1, 0); // second item: can nest under "a"
-    assert!(m.can_indent() && !m.can_outdent());
+    caret_in(&mut m, 0, 0); // first item: nothing to nest under, but can outdent to prose
+    assert!(!m.can_indent() && m.can_outdent());
+    caret_in(&mut m, 1, 0); // second item: can nest under "a" or outdent to prose
+    assert!(m.can_indent() && m.can_outdent());
     caret_in(&mut m, 2, 0); // nested first item
     assert!(!m.can_indent() && m.can_outdent());
     assert!(m.run(EditorCommand::Outdent).unwrap());

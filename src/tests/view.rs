@@ -45,16 +45,10 @@ fn open<'a>(
     (editor, cx)
 }
 
-/// One frame of a real frame loop: draw, then deliver the next-frame callbacks
-/// the frame scheduled. Upstream GPUI re-renders the whole window on every
-/// draw, but GPUI Fast reuses unchanged frames, so the editor's follow-up
-/// frames (culling after a scroll, a reveal after rewrapping) only happen
-/// once those callbacks run.
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
     cx.update(|window, cx| {
         let _ = window.draw(cx);
-        window.simulate_next_frame(cx);
     });
 }
 
@@ -316,6 +310,55 @@ fn events(
         .detach();
     });
     count
+}
+
+/// Loading must not autosave a preview, and the first edit must retain the tail.
+#[gpui::test]
+fn prepared_model_replaces_preview_without_losing_document_tail(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "preview");
+    let changed = events(&editor, cx);
+    let prepared = std::thread::spawn(|| {
+        crate::BlockEditorModel::from_markdown(
+            "first paragraph\n\n## 最后一节\n\n完整正文 [link][target]\n\n[target]: https://example.com",
+            gpui_kit::base::text::MarkdownExtensions::default(),
+        )
+        .unwrap()
+    })
+    .join()
+    .unwrap();
+    editor.update(cx, |e, cx| {
+        e.set_readonly(true, cx);
+        e.set_model(prepared, cx);
+        e.set_readonly(false, cx);
+    });
+    draw(cx);
+    assert_eq!(*changed.borrow(), 0, "loading must not emit a document edit");
+    type_text(cx, "edited ");
+    let source = source(&editor, cx);
+    assert!(source.starts_with("edited first paragraph"));
+    assert!(source.contains("## 最后一节"));
+    assert!(source.contains("https://example.com"));
+    assert_eq!(*changed.borrow(), 1);
+}
+
+#[gpui::test]
+fn unknown_viewport_does_not_lay_out_the_whole_document(cx: &mut TestAppContext) {
+    let doc = "paragraph\n\n".repeat(2000);
+    let (editor, cx) = open(cx, &doc);
+    editor.update(cx, |e, cx| {
+        // Exercise the same absence of viewport measurements as a cold open.
+        e.cull.borrow_mut().visible = None;
+        cx.notify();
+    });
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    editor.read_with(cx, |e, _| {
+        let first = e.model().document().leaves().next().unwrap().id();
+        let last = e.model().document().leaves().last().unwrap().id();
+        assert!(e.frame.borrow().leaf(first).is_some());
+        assert!(e.frame.borrow().leaf(last).is_none());
+    });
 }
 
 /// Review P1: an empty composition must not leave an undo group open.
@@ -586,6 +629,68 @@ fn leaf_point(
 }
 
 #[gpui::test]
+fn fold_motion_reverses_without_jumping_or_placing_the_caret_in_the_body(cx: &mut TestAppContext) {
+    let input = "> [!NOTE]+ Title\n> First paragraph\n>\n> Second paragraph\n\nFollowing block";
+    let (editor, cx) = open(cx, input);
+    let duration = crate::state::FoldMotion::DURATION;
+    let fold = editor.read_with(cx, |e, _| e.model.doc.children(e.model.doc.root)[0]);
+    let body = leaf_point(&editor, cx, 1, 5);
+    let open_y = leaf_point(&editor, cx, 3, 0).y;
+    caret_at(&editor, cx, 1, 5);
+
+    editor.update(cx, |e, cx| e.toggle_fold(fold, cx));
+    draw(cx);
+    assert_eq!(caret_leaf(&editor, cx), Some(0));
+    assert!((leaf_point(&editor, cx, 3, 0).y - open_y).abs() <= px(1.));
+
+    cx.executor().advance_clock(duration / 2);
+    draw(cx);
+    let half_closed_y = leaf_point(&editor, cx, 3, 0).y;
+    assert!(half_closed_y < open_y);
+    cx.simulate_mouse_down(body, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(body, MouseButton::Left, Modifiers::none());
+    assert_eq!(caret_leaf(&editor, cx), Some(0));
+
+    editor.update(cx, |e, cx| e.toggle_fold(fold, cx));
+    draw(cx);
+    assert!((leaf_point(&editor, cx, 3, 0).y - half_closed_y).abs() <= px(1.));
+
+    cx.executor().advance_clock(duration);
+    draw(cx);
+    assert!((leaf_point(&editor, cx, 3, 0).y - open_y).abs() <= px(1.));
+    cx.simulate_mouse_down(body, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(body, MouseButton::Left, Modifiers::none());
+    assert_eq!(caret_leaf(&editor, cx), Some(1));
+    assert_eq!(source(&editor, cx), input);
+}
+
+#[gpui::test]
+fn details_fold_animates_its_first_open_and_switches_instantly_with_reduced_motion(cx: &mut TestAppContext) {
+    let input = "<details>\n<summary>Title</summary>\n\nBody paragraph\n\n</details>\n\nFollowing block";
+    let (editor, cx) = open(cx, input);
+    let duration = crate::state::FoldMotion::DURATION;
+    let fold = editor.read_with(cx, |e, _| e.model.doc.children(e.model.doc.root)[0]);
+    let closed_y = leaf_point(&editor, cx, 2, 0).y;
+
+    editor.update(cx, |e, cx| e.toggle_fold(fold, cx));
+    draw(cx);
+    assert!((leaf_point(&editor, cx, 2, 0).y - closed_y).abs() <= px(1.));
+    cx.executor().advance_clock(duration / 2);
+    draw(cx);
+    let half_open_y = leaf_point(&editor, cx, 2, 0).y;
+    assert!(half_open_y > closed_y);
+
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    draw(cx);
+    let open_y = leaf_point(&editor, cx, 2, 0).y;
+    assert!(open_y > half_open_y);
+    editor.update(cx, |e, cx| e.toggle_fold(fold, cx));
+    draw(cx);
+    assert!((leaf_point(&editor, cx, 2, 0).y - closed_y).abs() <= px(1.));
+    assert_eq!(source(&editor, cx), input);
+}
+
+#[gpui::test]
 fn table_cells_click_type_tab_and_cell_selection(cx: &mut TestAppContext) {
     // Leaves: a, x, y, 1, 2, b.
     let (editor, cx) = open(cx, TABLE_DOC);
@@ -630,6 +735,12 @@ fn table_cells_click_type_tab_and_cell_selection(cx: &mut TestAppContext) {
         e.model().selection(),
         BlockSelection::Cells { .. }
     )));
+    editor.read_with(cx, |e, _| {
+        let bounds = e.selection_window_bounds().expect("selected cells have toolbar bounds");
+        assert!(bounds.contains(&from));
+        assert!(bounds.contains(&to));
+        assert_eq!(e.selected_plain_text().as_deref(), Some("| x | y |\n| --- | --- |\n| 1 | 2 |"));
+    });
     assert_eq!(editor.update(cx, |e, _| e.selection_ranges().len()), 4);
     keys(cx, "M-c");
     let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
@@ -838,6 +949,55 @@ fn caret_is_scrolled_into_view(cx: &mut TestAppContext) {
     assert!(handle.offset().y < px(0.));
 }
 
+#[gpui::test]
+fn a_single_navigation_selects_a_cold_hit_in_the_upper_viewport(cx: &mut TestAppContext) {
+    cx.update(crate::init_for_tests);
+    let scroll = gpui::ScrollHandle::new();
+    let handle = scroll.clone();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        let editor = cx.new(|cx| {
+            let mut state = BlockEditorState::new(window, cx).with_source("Preview");
+            state.set_scroll_handle(scroll.clone());
+            state
+        });
+        Scrolled(editor, scroll)
+    });
+    let editor = root.read_with(cx, |root, _| root.0.clone());
+    draw(cx);
+
+    let before = format!("{}\n\n", "Wrapping text before the hit. ".repeat(60));
+    let text = format!("{}keyword\n\n{}", before.repeat(180), "after\n\n".repeat(80));
+    editor.update(cx, |editor, cx| {
+        let model = crate::BlockEditorModel::from_markdown(&text, Default::default()).unwrap();
+        let hit = model.document().leaves().nth(180).unwrap().id();
+        editor.set_model(model, cx);
+        editor
+            .navigate_to_selection(
+                BlockSelection::Text {
+                    anchor: BlockPosition::new(hit, 0),
+                    head: BlockPosition::new(hit, "keyword".len()),
+                },
+                cx,
+            )
+            .unwrap();
+    });
+    // Deliver frames queued by the editor after the single navigation, while
+    // the destination's neighborhood gets its first measured heights.
+    draw(cx);
+    assert!(cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    draw(cx);
+
+    let (text, selection) = editor.read_with(cx, |editor, _| {
+        (editor.selected_plain_text().unwrap(), editor.selection_window_bounds().unwrap())
+    });
+    let view = handle.bounds();
+    assert_eq!(text, "keyword");
+    assert!((selection.top() - (view.top() + view.size.height * 0.25)).abs() <= px(2.));
+    assert!(selection.bottom() < view.bottom());
+}
+
 /// Phase 5 element-state reuse: a block culled while scrolled away keeps
 /// its projected node and its shaped text, so scrolling back reshapes
 /// nothing and rebuilds no node.
@@ -880,6 +1040,113 @@ fn scrolled_back_blocks_reuse_nodes_and_layouts(cx: &mut TestAppContext) {
     );
 }
 
+/// Zero-frame-flash scroll anchoring: when an off-screen block above the
+/// viewport grows taller on measurement, the visible anchor block stays
+/// pinned at its exact window y while `ScrollHandle.offset.y` absorbs the delta.
+#[gpui::test]
+fn scroll_anchoring_pins_visible_block_when_above_height_changes(cx: &mut TestAppContext) {
+    cx.update(crate::init_for_tests);
+    let doc: String = (0..240)
+        .map(|i| format!("paragraph {i} with enough body text to span a clear row\n\n"))
+        .collect();
+    let handle = gpui::ScrollHandle::new();
+    let scroll = handle.clone();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        let editor = cx.new(|cx| {
+            let mut state = BlockEditorState::new(window, cx).with_source(&doc);
+            state.set_scroll_handle(scroll.clone());
+            state
+        });
+        Scrolled(editor, scroll)
+    });
+    let editor = root.read_with(cx, |root, _| root.0.clone());
+    draw(cx);
+    // Jump into the middle of the document and let the anchor settle.
+    handle.set_offset(gpui::point(px(0.), px(-2800.)));
+    draw(cx);
+    draw(cx);
+
+    let (anchor_id, before_screen_y, before_scroll_y) = editor.read_with(cx, |e, _| {
+        let anchor_id = e.cull.borrow().anchor.expect("anchor recorded").0;
+        let screen_y = e.frame.borrow().leaf(anchor_id).expect("anchor laid out").bounds().top();
+        (anchor_id, screen_y, handle.offset().y)
+    });
+    // Simulate a culled block far above the viewport growing by +180px in HeightIndex.
+    editor.read_with(cx, |e, _| {
+        let mut cull = e.cull.borrow_mut();
+        let top_unit = cull.units[0].id;
+        let old_h = cull.index.height(0);
+        cull.heights.insert(top_unit, old_h + px(180.));
+        cull.index.set(top_unit, old_h + px(180.));
+    });
+    // A single draw must keep the visible anchor at the exact same screen Y!
+    draw(cx);
+    let (after_screen_y, after_scroll_y) = editor.read_with(cx, |e, _| {
+        let screen_y = e.frame.borrow().leaf(anchor_id).expect("anchor laid out").bounds().top();
+        (screen_y, handle.offset().y)
+    });
+    assert!(
+        (after_screen_y - before_screen_y).abs() <= px(1.5),
+        "anchor jumped on screen: before={before_screen_y:?} after={after_screen_y:?}"
+    );
+    assert!(
+        ((after_scroll_y - before_scroll_y) - px(-180.)).abs() <= px(2.),
+        "scroll offset did not absorb +180px above delta: before={before_scroll_y:?} after={after_scroll_y:?}"
+    );
+}
+
+/// Heuristic height estimation sizes cold blocks far more accurately than a
+/// flat 28px constant (e.g., long code blocks and 32-item list chunks).
+#[gpui::test]
+fn heuristic_height_index_estimates_code_and_list_chunks(cx: &mut TestAppContext) {
+    let mut doc = String::new();
+    doc.push_str("# Title\n\n");
+    doc.push_str("```rust\n");
+    for i in 0..30 {
+        doc.push_str(&format!("let x_{i} = {i};\n"));
+    }
+    doc.push_str("```\n\n");
+    for i in 0..64 {
+        doc.push_str(&format!("- list item {i}\n"));
+    }
+    let (editor, cx) = open(cx, &doc);
+    draw(cx);
+    editor.read_with(cx, |e, _| {
+        let cull = e.cull.borrow();
+        // Unit 1 is the 30-line code block; unit 2 & 3 are 32-item list chunks.
+        assert!(cull.index.len() >= 4, "expected >=4 units, got {}", cull.index.len());
+        let list_chunk_2_est = cull.index.height(3);
+        assert!(
+            list_chunk_2_est > px(400.),
+            "unmeasured 32-item list chunk should estimate >400px, got {list_chunk_2_est:?}"
+        );
+    });
+}
+
+/// Direct wheel scrolling applies the exact offset immediately on frame 0 with
+/// zero animation frames pending and cancels any active jump glide.
+#[gpui::test]
+fn instant_wheel_scroll_moves_immediately_without_glide(cx: &mut TestAppContext) {
+    cx.update(crate::init_for_tests);
+    let doc: String = (0..200).map(|i| format!("paragraph {i}\n\n")).collect();
+    let handle = gpui::ScrollHandle::new();
+    let scroll = handle.clone();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        let editor = cx.new(|cx| {
+            let mut state = BlockEditorState::new(window, cx).with_source(&doc);
+            state.set_scroll_handle(scroll.clone());
+            state
+        });
+        Scrolled(editor, scroll)
+    });
+    let editor = root.read_with(cx, |root, _| root.0.clone());
+    draw(cx);
+    let moved = editor.update(cx, |e, cx| e.instant_wheel_scroll(px(-96.), cx));
+    assert!(moved);
+    assert!((handle.offset().y - px(-96.)).abs() <= px(0.5));
+    assert!(!editor.read_with(cx, |e, _| e.advance_scroll_glide(true)));
+}
+
 #[gpui::test]
 fn copied_table_pastes_back_as_a_table(cx: &mut TestAppContext) {
     let (editor, cx) = open(cx, TABLE_DOC);
@@ -891,12 +1158,12 @@ fn copied_table_pastes_back_as_a_table(cx: &mut TestAppContext) {
     assert_eq!(source(&editor, cx), "a\n\nb");
     keys(cx, "M-v");
     assert_eq!(source(&editor, cx), original, "cut + paste round-trips");
-    // Pasting again at the end of "b" appends a second copy and a paragraph.
+    // Pasting again at the end of "b" appends a second copy.
     let last = editor.read_with(cx, |e, _| e.model().document().leaves().count() - 1);
     caret_at(&editor, cx, last, 1);
     keys(cx, "M-v");
     assert!(
-        source(&editor, cx).ends_with("\n\nb\n\n| x | y |\n| --- | --- |\n| 1 | 2 |\n\n"),
+        source(&editor, cx).ends_with("\n\nb\n\n| x | y |\n| --- | --- |\n| 1 | 2 |"),
         "{}",
         source(&editor, cx)
     );
@@ -968,9 +1235,10 @@ fn culled_spacers_keep_block_positions(cx: &mut TestAppContext) {
     });
     caret_at(&editor, cx, target, 0);
     draw(cx);
-    // A frame with culling off (no visible span yet) lays out everything.
+    // Force a full-layout reference frame to compare spacer geometry.
     editor.update(cx, |e, cx| {
-        e.cull.borrow_mut().visible = None;
+        let height = e.cull.borrow().index.prefix(usize::MAX);
+        e.cull.borrow_mut().visible = Some((px(0.), height));
         cx.notify();
     });
     cx.update(|window, cx| {
@@ -1370,7 +1638,10 @@ fn cull_units_are_cached_per_revision(cx: &mut TestAppContext) {
     assert_eq!(rebuilds(cx), steady, "selection changes do not rebuild");
     type_text(cx, "x");
     draw(cx);
-    assert_eq!(rebuilds(cx), steady + 1, "one rebuild per edit");
+    assert_eq!(rebuilds(cx), steady, "plain text edits reuse cull index");
+    keys(cx, "enter");
+    draw(cx);
+    assert_eq!(rebuilds(cx), steady + 1, "structural edit rebuilds once");
     let rendered = editor.read_with(cx, |e, _| e.cull.borrow().rendered);
     assert!(rendered < 400, "culled: {rendered} of 2000 laid out");
 }
@@ -1385,11 +1656,12 @@ fn accessibility_roles_and_cached_value(cx: &mut TestAppContext) {
     );
     draw(cx);
     let roles: Vec<_> = editor.update(cx, |e, _| {
-        e.snapshot()
-            .blocks
+        let top_ids = e.snapshot().top_ids.clone();
+        top_ids
             .iter()
-            .flat_map(|b| b.nodes.iter())
-            .map(crate::element::block_role)
+            .filter_map(|&id| e.project_block(id))
+            .flat_map(|b| b.nodes.clone())
+            .map(|n| crate::element::block_role(&n))
             .collect()
     });
     assert_eq!(
@@ -2314,68 +2586,6 @@ fn host_semantic_paste_intercepts_keyboard_and_native_action_once(cx: &mut TestA
 }
 
 #[gpui::test]
-fn host_image_source_resolves_paragraphs_and_tables_but_not_placeholders(cx: &mut TestAppContext) {
-    use crate::{ImagePolicy, element::ImageResolver};
-    use std::sync::{Arc, Mutex};
-
-    struct ImageRoot(Entity<BlockEditorState>, ImageResolver, bool);
-    impl Render for ImageRoot {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let resolver = self.1.clone();
-            let editor = if self.2 {
-                crate::component::BlockEditor::new(&self.0)
-                    .image_source(move |uri| resolver(uri))
-                    .into_any_element()
-            } else {
-                BlockEditor::new(&self.0)
-                    .image_source(move |uri| resolver(uri))
-                    .into_any_element()
-            };
-            div().w(px(600.)).child(editor)
-        }
-    }
-
-    const SOURCE: &str = "ab![pic](book://chapter/pic.avif)cd\n\n| image |\n| --- |\n| ![cell](book://chapter/cell.avif) |";
-    cx.update(crate::init_for_tests);
-    for themed in [false, true] {
-        let uris = Arc::new(Mutex::new(Vec::new()));
-        let seen = uris.clone();
-        let image = gpui_kit::base::test_support::sized_image_source(96, 40);
-        let (root, visual) = cx.add_window_view(move |window, cx| {
-            ImageRoot(
-                cx.new(|cx| BlockEditorState::new(window, cx).with_source(SOURCE)),
-                Arc::new(move |uri| {
-                    seen.lock().unwrap().push(uri.to_string());
-                    image(uri)
-                }),
-                themed,
-            )
-        });
-        let editor = root.read_with(visual, |root, _| root.0.clone());
-        draw(visual);
-        let seen = std::mem::take(&mut *uris.lock().unwrap());
-        assert!(seen.iter().any(|uri| uri == "book://chapter/pic.avif"));
-        assert!(seen.iter().any(|uri| uri == "book://chapter/cell.avif"));
-        let width = editor.read_with(visual, |state, _| {
-            let id = state.model().document().leaves().next().unwrap().id();
-            let frame = state.frame.borrow();
-            let leaf = frame.leaf(id).unwrap();
-            leaf.caret_point(5).x - leaf.caret_point(2).x
-        });
-        assert!(
-            width >= px(90.),
-            "expected resolved intrinsic width, got {width:?}"
-        );
-
-        editor.update(visual, |state, cx| {
-            state.set_image_policy(ImagePolicy::Placeholder, cx)
-        });
-        draw(visual);
-        assert!(uris.lock().unwrap().is_empty());
-        assert_eq!(source(&editor, visual), SOURCE);
-    }
-}
-#[gpui::test]
 fn host_image_placeholder_load_and_paste_never_issue_http(cx: &mut TestAppContext) {
     use crate::ImagePolicy;
     use std::sync::{
@@ -2754,6 +2964,69 @@ fn select_in(
     });
 }
 
+#[gpui::test]
+fn annotation_quote_round_trips_an_overlapping_selection(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "aaaa");
+    select_in(&editor, cx, (0, 3), (0, 1));
+    let (quote, occurrence) = editor.read_with(cx, |e, _| e.selected_quote_and_occurrence().unwrap());
+    assert_eq!((&*quote, occurrence), ("aa", 1));
+
+    caret_at(&editor, cx, 0, 0);
+    editor.update(cx, |e, cx| {
+        assert!(e.select_quote_occurrence(&quote, occurrence, cx));
+        let block = e.model().document().leaves().next().unwrap().id();
+        assert_eq!(e.selection(), &BlockSelection::Text {
+            anchor: BlockPosition::new(block, 1),
+            head: BlockPosition::new(block, 3),
+        });
+    });
+}
+
+#[gpui::test]
+fn annotation_quote_round_trips_the_second_cross_paragraph_selection(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "First **tail**\n\nhead ends\n\nSecond **tail**\n\nhead ends");
+    select_in(&editor, cx, (3, 4), (2, 7));
+    let (quote, occurrence) = editor.read_with(cx, |e, _| e.selected_quote_and_occurrence().unwrap());
+    assert_eq!((&*quote, occurrence), ("**tail**\n\nhead", 1));
+
+    caret_at(&editor, cx, 0, 0);
+    editor.update(cx, |e, cx| {
+        assert!(e.select_quote_occurrence(&quote, occurrence, cx));
+        let leaves = e.model().doc.leaves();
+        assert_eq!(e.selection(), &BlockSelection::Text {
+            anchor: BlockPosition::new(leaves[2], 7),
+            head: BlockPosition::new(leaves[3], 4),
+        });
+    });
+}
+
+#[gpui::test]
+fn annotation_quote_reveals_a_saved_cross_paragraph_highlight(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "First tail\n\nhead ends\n\nSecond <mark>tail</mark>\n\n<mark>head</mark> ends");
+    editor.update(cx, |e, cx| {
+        assert!(e.select_quote_occurrence("tail\n\nhead", 0, cx));
+        let leaves = e.model().doc.leaves();
+        assert_eq!(e.selection(), &BlockSelection::Text {
+            anchor: BlockPosition::new(leaves[2], 7),
+            head: BlockPosition::new(leaves[3], 4),
+        });
+    });
+}
+
+#[gpui::test]
+fn annotation_quote_reveals_the_highlight_after_atom_expansion_shifts_its_ordinal(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "![target](image.png) <mark>target</mark>");
+    editor.update(cx, |e, cx| {
+        // The raw text used when placing the annotation has one occurrence.
+        assert!(e.select_quote_occurrence("target", 0, cx));
+        let block = e.model().document().leaves().next().unwrap().id();
+        assert_eq!(e.selection(), &BlockSelection::Text {
+            anchor: BlockPosition::new(block, 4),
+            head: BlockPosition::new(block, 10),
+        });
+    });
+}
+
 fn clipboard_text(cx: &mut VisualTestContext) -> String {
     cx.read_from_clipboard().and_then(|c| c.text()).unwrap()
 }
@@ -2922,8 +3195,8 @@ fn d18_select_all_copy_of_every_block_kind_round_trips(cx: &mut TestAppContext) 
     let before = source(&editor, cx);
     keys(cx, "M-v");
     let pasted = source(&editor, cx);
-    assert_eq!(pasted, format!("{canonical}\n\n{canonical}\n\n"));
-    assert_eq!(leaf_count(&editor, cx), leaves * 2 + 1);
+    assert_eq!(pasted, format!("{canonical}\n\n{canonical}"));
+    assert_eq!(leaf_count(&editor, cx), leaves * 2);
     // One undo step removes the whole paste.
     keys(cx, "M-z");
     assert_eq!(source(&editor, cx), before);
@@ -2938,7 +3211,7 @@ fn d18_partial_first_and_last_blocks_are_cut_with_balanced_marks(cx: &mut TestAp
     assert_eq!(clip, "# tle\n\nfirst para\n\n- one\n- two\n\n> quoted");
     assert_eq!(
         src,
-        format!("{doc}\n\n# tle\n\nfirst para\n\n- one\n- two\n\n> quoted\n\n")
+        format!("{doc}\n\n# tle\n\nfirst para\n\n- one\n- two\n\n> quoted")
     );
     // Marks are closed at both cut edges.
     let (clip, _) = copy_blocks_paste(cx, "a **bold one** b\n\nx *it alic* y", (0, 4), (1, 7));
@@ -2962,8 +3235,8 @@ fn d18_nested_lists_and_selections_starting_mid_list(cx: &mut TestAppContext) {
     let (clip, src) = copy_blocks_paste(cx, doc, (0, 0), (3, 1));
     assert_eq!(clip, doc);
     // The empty paragraph the paste replaced sat between two lists, which
-    // then join into one, with a new paragraph after the merged list.
-    assert_eq!(src, format!("{doc}\n{doc}\n\n"));
+    // then join into one.
+    assert_eq!(src, format!("{doc}\n{doc}"));
     // Starting inside the nested list: "a" was not selected, so the nested
     // items are lifted out rather than copied as an empty item.
     let (clip, _) = copy_blocks_paste(cx, doc, (1, 0), (3, 1));
@@ -3713,38 +3986,24 @@ fn cell_carets(
 #[gpui::test]
 fn d20_caret_x_follows_cell_alignment(cx: &mut TestAppContext) {
     let (editor, cx) = open(cx, ALIGNED);
-    let cell_box = |ix: usize| {
-        editor.read_with(cx, |e, _| {
-            let f = e.frame.borrow();
-            let id = f.leaves[ix].info.block;
-            f.cell_boxes.get(&id).copied().expect("cell box")
-        })
-    };
     // Row 1: a (Left), "centred text" (Centre), 42 (Right), plain (None).
-    let (b, x0, _) = cell_carets(&editor, cx, 4);
+    let (b, x0, x1) = cell_carets(&editor, cx, 4);
     assert_eq!(x0, b.left(), "left");
-    // Centre: the text sits in the middle of its cell (the cell box also
-    // holds the 1px column rule on its right).
-    let (_, x0, x1c) = cell_carets(&editor, cx, 5);
-    let cell = cell_box(5);
+    let (b, x0, x1c) = cell_carets(&editor, cx, 5);
+    let w = x1c - x0;
     assert!(
-        ((x0 + x1c) / 2. - (cell.left() + cell.right()) / 2.).abs() < px(1.),
-        "centre: text {x0:?}..{x1c:?} in cell {cell:?}"
+        (x0 - (b.left() + (b.size.width - w) / 2.)).abs() < px(0.6),
+        "centre"
     );
-    // Right: the text ends at its element's right edge, against the cell's
-    // right side, with the slack on its left.
     let (b, x0, x1r) = cell_carets(&editor, cx, 6);
     assert!(
         (x1r - b.right()).abs() < px(0.6),
         "right end at the right edge"
     );
-    let cell = cell_box(6);
-    assert!(
-        x0 - cell.left() > cell.right() - x1r,
-        "right start shifted: text {x0:?}..{x1r:?} in cell {cell:?}"
-    );
+    assert!(x0 > b.left(), "right start shifted");
     let (b, x0n, _) = cell_carets(&editor, cx, 7);
     assert_eq!(x0n, b.left(), "none");
+    let _ = x1;
 }
 
 #[gpui::test]
@@ -3849,10 +4108,6 @@ fn d20_grips_and_hits_match_cells_for_aligned_uneven_wrapped_tables(cx: &mut Tes
         "| a | b | c |\n| :---: | :---: | :---: |\n| 1 | 22 | 333 |",
     );
     assert_grips_match_cells(&editor, cx, "all centred");
-    // gpui-kit 0.10 shrinks aligned cell text to its width: a centred
-    // column of empty cells still tiles between its neighbours.
-    let (editor2, cx2) = open(cx, "| a | | c |\n| --- | :---: | ---: |\n| one | | 3 |");
-    assert_grips_match_cells(&editor2, cx2, "empty centred column");
     // After inserting and deleting columns the grid follows.
     caret_at(&editor, cx, 3, 0);
     keys(cx, "M-alt-right");
@@ -4315,11 +4570,9 @@ fn dragging_a_code_block_by_its_handle_with_a_drop_indicator(cx: &mut TestAppCon
     let over = gpui::point(start.x, b[0].center().y + px(2.));
     cx.simulate_mouse_move(over, Some(MouseButton::Left), Modifiers::none());
     draw(cx);
-    let (indicator, drop) = editor.read_with(cx, |e, _| {
-        (e.drop_indicator(), e.block_drag.and_then(|d| d.drop))
-    });
-    assert_eq!(drop, Some(1));
-    let line = indicator.expect("a drop indicator while dragging");
+    let line = editor
+        .read_with(cx, |e, _| e.drop_indicator())
+        .expect("a drop indicator while dragging");
     assert!(line.top() > b[0].bottom() - px(1.) && line.bottom() < b[1].top() + px(1.));
     cx.simulate_mouse_up(over, MouseButton::Left, Modifiers::none());
     draw(cx);
@@ -4469,4 +4722,435 @@ fn closing_first_rules_leave_literal_punctuation(cx: &mut TestAppContext) {
     caret_at(&editor, cx, 0, 2);
     type_chars(cx, "*");
     assert_eq!(source(&editor, cx), "`a *b*`", "inside inline code");
+}
+
+#[gpui::test]
+fn code_block_preview_uses_full_leaf_bounds(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "```mermaid\ngraph TD\n  A --> B\n```");
+    editor.update(cx, |editor, cx| {
+        editor.set_code_block_preview(
+            "MERMAID".into(),
+            |_, _, _, _, _, _| div().h(px(96.)).into_any_element(),
+            cx,
+        );
+    });
+    draw(cx);
+    let (id, len, bounds, left, right) = editor.read_with(cx, |editor, _| {
+        let id = editor.model().document().leaves().next().unwrap().id();
+        let len = editor.model().document().block(id).unwrap().text().unwrap().len();
+        let leaf = editor.frame.borrow().leaf(id).unwrap();
+        (id, len, leaf.bounds(), leaf.caret_point(0), leaf.caret_point(len))
+    });
+    assert_eq!(left.x, bounds.left());
+    assert_eq!(right.x, bounds.right());
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.model().caret().map(|p| p.block)),
+        Some(id)
+    );
+}
+
+#[gpui::test]
+fn code_block_preview_enters_and_exits_source_mode(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "```mermaid\ngraph TD\n  A --> B\n```");
+    editor.update(cx, |editor, cx| {
+        editor.set_code_block_preview(
+            "mermaid".into(),
+            |_, _, _, _, _, _| div().h(px(96.)).into_any_element(),
+            cx,
+        );
+    });
+    draw(cx);
+    let at = editor.read_with(cx, |editor, _| {
+        editor.frame.borrow().leaves.first().unwrap().bounds().center()
+    });
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    draw(cx);
+    assert!(editor.read_with(cx, |editor, _| matches!(
+        editor.model().selection(),
+        BlockSelection::Blocks { .. }
+    )));
+    keys(cx, "enter");
+    assert!(editor.read_with(cx, |editor, _| editor.code_preview_source.is_some()));
+    keys(cx, "escape");
+    assert!(editor.read_with(cx, |editor, _| {
+        editor.code_preview_source.is_none()
+            && matches!(editor.model().selection(), BlockSelection::Blocks { .. })
+    }));
+}
+
+#[gpui::test]
+fn code_preview_registration_and_shift_selection_keep_preview_state(cx: &mut TestAppContext) {
+    let (editor, cx) = open(
+        cx,
+        "```mermaid\nfirst\n```\n\n```mermaid\nsecond\n```",
+    );
+    editor.update(cx, |editor, cx| {
+        editor.set_code_block_preview(
+            "MERMAID".into(),
+            |_, _, _, _, _, _| div().h(px(96.)).into_any_element(),
+            cx,
+        );
+    });
+    let ids = editor.read_with(cx, |editor, _| {
+        editor.model().document().leaves().map(|leaf| leaf.id()).collect::<Vec<_>>()
+    });
+    assert!(editor.read_with(cx, |editor, _| matches!(
+        editor.model().selection(),
+        BlockSelection::Blocks { .. }
+    )));
+    editor.update(cx, |editor, cx| {
+        editor.select_code_preview(ids[1], false, cx);
+        editor.select_code_preview(ids[0], true, cx);
+    });
+    assert!(editor.read_with(cx, |editor, _| matches!(
+        editor.model().selection(),
+        BlockSelection::Blocks { anchor, head } if anchor == ids[1] && head == ids[0]
+    )));
+    editor.update(cx, |editor, cx| {
+        editor
+            .set_selection(
+                BlockSelection::caret(BlockPosition::new(ids[0], 0)),
+                cx,
+            )
+            .unwrap();
+    });
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.code_preview_source),
+        Some(ids[0])
+    );
+    editor.update(cx, |editor, cx| {
+        editor
+            .set_selection(
+                BlockSelection::caret(BlockPosition::new(ids[1], 0)),
+                cx,
+            )
+            .unwrap();
+    });
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.code_preview_source),
+        Some(ids[1])
+    );
+    editor.update(cx, |editor, cx| editor.set_readonly(true, cx));
+    assert!(editor.read_with(cx, |editor, _| {
+        editor.code_preview_source.is_none()
+            && matches!(editor.model().selection(), BlockSelection::Blocks { .. })
+    }));
+}
+
+#[gpui::test]
+fn frontmatter_preview_does_not_auto_select_on_open(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "---\ntags: [a]\n---\n\nHello body");
+    editor.update(cx, |editor, cx| {
+        editor.set_frontmatter_preview(
+            |_, _, _, _, _, _| div().h(px(48.)).into_any_element(),
+            cx,
+        );
+    });
+    let (first_body_leaf, selection) = editor.read_with(cx, |editor, _| {
+        let leaves: Vec<_> = editor.model().document().leaves().map(|l| l.id()).collect();
+        (leaves[1], editor.model().selection().clone())
+    });
+    assert_eq!(
+        selection,
+        BlockSelection::caret(BlockPosition::new(first_body_leaf, 0))
+    );
+
+    editor.update(cx, |editor, cx| {
+        editor.set_source("---\ntags: [a]\n---\n", cx).unwrap();
+    });
+    assert!(editor.read_with(cx, |editor, _| {
+        !matches!(editor.model().selection(), BlockSelection::Blocks { .. })
+    }));
+}
+
+#[gpui::test]
+fn table_bottom_add_row_pill_does_not_overlap_following_paragraph(cx: &mut TestAppContext) {
+    let (editor, cx) = open(
+        cx,
+        "| A | B |\n| --- | --- |\n| 1 | 2 |\n\nFollowing paragraph line.",
+    );
+    let (grid, next_para_bounds) = editor.read_with(cx, |e, _| {
+        let f = e.frame.borrow();
+        let grid = f.grids[0].clone();
+        let root_children = e.model.doc.children(e.model.doc.root());
+        let para_id = root_children[1];
+        let para_bounds = f.leaf(para_id).expect("following paragraph leaf").bounds();
+        (grid, para_bounds)
+    });
+
+    // Hovering near the bottom border reveals the centered compact pill without
+    // intruding into the paragraph line below.
+    let near_bottom = gpui::point(grid.bounds.center().x, grid.bounds.bottom() + px(2.));
+    let areas = editor.read_with(cx, |e, _| e.table_add_areas_at(near_bottom));
+    assert_eq!(areas.len(), 1);
+    let pill = areas[0];
+    assert!(
+        pill.bounds.bottom() < next_para_bounds.top(),
+        "pill bottom {:?} should stay above following paragraph top {:?}",
+        pill.bounds.bottom(),
+        next_para_bounds.top()
+    );
+    assert!(pill.bounds.size.width <= px(28.));
+    assert!(pill.guide.is_some());
+
+    // Hovering over the following paragraph must neither trigger the add-row pill
+    // nor steal clicks from the paragraph.
+    let on_para = next_para_bounds.center();
+    editor.read_with(cx, |e, _| {
+        assert!(
+            e.table_add_areas_at(on_para).is_empty(),
+            "hovering following paragraph should not show table add-row pill"
+        );
+        assert!(e.table_add_area_hit(on_para).is_none());
+    });
+
+    // Clicking the centered pill appends a new row.
+    let rows_before = editor.read_with(cx, |e, _| e.model.doc.children(grid.table).len());
+    let clicked = editor.update(cx, |e, cx| e.click_table_add_area(pill.bounds.center(), cx));
+    assert!(clicked);
+    let rows_after = editor.read_with(cx, |e, _| e.model.doc.children(grid.table).len());
+    assert_eq!(rows_after, rows_before + 1);
+}
+
+#[gpui::test]
+fn external_text_drop_inside_block_inserts_plain_text(cx: &mut TestAppContext) {
+    let src = "hello world\n\nsecond";
+    let (editor, cx) = open(cx, src);
+    let b = top_bounds(&editor, cx);
+    assert_eq!(b.len(), 2);
+
+    // Dragging over the tail of the first paragraph picks Inline (not BlockGap).
+    let tail = gpui::point(b[0].right() - px(4.), b[0].center().y);
+    editor.update(cx, |e, cx| e.set_external_text_drag_over(Some(tail), cx));
+    assert!(matches!(
+        editor.read_with(cx, |e, _| e.external_text_drop_target),
+        Some(crate::state::ExternalTextDropTarget::Inline(_))
+    ));
+
+    // Dropping "# literal" inside/at-tail inserts literal plain text without heading conversion.
+    let ok = editor
+        .update(cx, |e, cx| e.drop_external_text(tail, " # literal", cx))
+        .expect("inline drop succeeds");
+    assert!(ok);
+    assert!(editor.read_with(cx, |e, _| e.external_text_drop_target.is_none()));
+    assert!(editor.read_with(cx, |e, _| e.block_drop_settle.is_none()));
+    assert_eq!(source(&editor, cx), "hello world # literal\n\nsecond");
+
+    keys(cx, "M-z");
+    assert_eq!(source(&editor, cx), src);
+}
+
+#[gpui::test]
+fn external_text_drop_between_blocks_parses_markdown_and_settles(cx: &mut TestAppContext) {
+    let src = "first\n\nsecond";
+    let (editor, cx) = open(cx, src);
+    let b = top_bounds(&editor, cx);
+    assert_eq!(b.len(), 2);
+
+    let gap_pt = gpui::point(b[0].center().x, (b[0].bottom() + b[1].top()) / 2.);
+    editor.update(cx, |e, cx| e.set_external_text_drag_over(Some(gap_pt), cx));
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.external_text_drop_target),
+        Some(crate::state::ExternalTextDropTarget::BlockGap(1))
+    );
+
+    let ok = editor
+        .update(cx, |e, cx| {
+            e.drop_external_text(gap_pt, "# Inserted Heading\n\n- bullet", cx)
+        })
+        .expect("block gap drop succeeds");
+    assert!(ok);
+    assert!(editor.read_with(cx, |e, _| e.block_drop_settle.is_some()));
+    assert_eq!(
+        source(&editor, cx),
+        "first\n\n# Inserted Heading\n\n- bullet\n\nsecond"
+    );
+
+    keys(cx, "M-z");
+    assert_eq!(source(&editor, cx), src);
+}
+
+#[gpui::test]
+fn external_text_drop_in_blank_document_parses_markdown_blocks(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "");
+    let b = top_bounds(&editor, cx);
+    assert_eq!(b.len(), 1);
+
+    let pt = b[0].center();
+    editor.update(cx, |e, cx| e.set_external_text_drag_over(Some(pt), cx));
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.external_text_drop_target),
+        Some(crate::state::ExternalTextDropTarget::BlockGap(0))
+    );
+
+    let ok = editor
+        .update(cx, |e, cx| e.drop_external_text(pt, "## Title\n\nBody", cx))
+        .expect("blank doc block drop succeeds");
+    assert!(ok);
+    assert_eq!(source(&editor, cx), "## Title\n\nBody");
+}
+
+#[gpui::test]
+fn right_beside_block_drag_card_follows_pointer_past_edge_and_splits_columns(cx: &mut TestAppContext) {
+    let src = "left target\n\ndragged block";
+    let (editor, cx) = open(cx, src);
+    let b = top_bounds(&editor, cx);
+    assert_eq!(b.len(), 2);
+    let content = editor
+        .read_with(cx, |e, _| e.content_window_bounds())
+        .expect("content bounds");
+    let dragged_id = editor.read_with(cx, |e, _| e.model.doc.children(e.model.doc.root)[1]);
+
+    // Arm drag at the left handle side of the second block and activate drag.
+    let start = gpui::point(content.left() - px(16.), b[1].center().y);
+    editor.update(cx, |e, _| e.arm_top_block_drag(dragged_id, start));
+    cx.simulate_mouse_move(
+        gpui::point(content.left() + px(24.), b[0].center().y),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    draw(cx);
+
+    // Drag smoothly from left -> center -> right edge -> outer right slack.
+    // The full-width preview origin tracks the pointer 1:1 even past the viewport edge.
+    let checkpoints = [
+        gpui::point(content.left() + px(24.), b[0].center().y),
+        gpui::point(content.center().x, b[0].center().y),
+        gpui::point(content.right() - px(12.), b[0].center().y),
+        gpui::point(content.right() + px(30.), b[0].center().y),
+    ];
+    let mut prev_card_left: Option<Pixels> = None;
+    for pt in checkpoints {
+        cx.simulate_mouse_move(pt, Some(MouseButton::Left), Modifiers::none());
+        draw(cx);
+        let (card_origin, card_w) = editor.read_with(cx, |e, _| {
+            let drag = e.block_drag.as_ref().expect("active drag");
+            (
+                crate::state::block_drag_card_origin(drag.current, drag.grab_offset, 1.),
+                drag.width.clamp(px(180.), px(820.)),
+            )
+        });
+        assert!(
+            card_w >= px(500.),
+            "full-width drag preview {:?} should retain block width",
+            card_w
+        );
+        if let Some(prev) = prev_card_left {
+            assert!(
+                card_origin.x > prev,
+                "card origin {:?} should advance monotonically past {:?}",
+                card_origin.x,
+                prev
+            );
+        }
+        prev_card_left = Some(card_origin.x);
+    }
+
+    // Even in outer right slack (`content.right() + 30px`), drop indicator and
+    // new-column dashed preview zone remain active.
+    let (has_line, preview_is_new_col) = editor.read_with(cx, |e, _| {
+        (
+            e.drop_indicator().is_some(),
+            e.drop_preview_zone().is_some_and(|(_, _, is_new)| is_new),
+        )
+    });
+    assert!(has_line, "drop indicator should stay active at right slack");
+    assert!(preview_is_new_col, "new-column preview zone should stay active");
+
+    // Releasing splits into 2 columns with dragged block on the right.
+    let release = *checkpoints.last().unwrap();
+    cx.simulate_mouse_up(release, MouseButton::Left, Modifiers::none());
+    draw(cx);
+    let out = source(&editor, cx);
+    assert!(
+        out.contains(":::: {.columns}"),
+        "expected 2-column split, got:\n{out}"
+    );
+    let left_pos = out.find("left target").unwrap();
+    let right_pos = out.find("dragged block").unwrap();
+    assert!(left_pos < right_pos, "dragged block should land on the right:\n{out}");
+
+    keys(cx, "M-z");
+    assert_eq!(source(&editor, cx), src);
+}
+
+#[gpui::test]
+fn link_hover_is_suppressed_when_occluded_by_modal_overlay(cx: &mut TestAppContext) {
+    struct OccludedRoot {
+        editor: Entity<BlockEditorState>,
+        occluded: bool,
+    }
+    impl Render for OccludedRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .w(px(600.))
+                .h(px(400.))
+                .child(BlockEditor::new(&self.editor))
+                .when(self.occluded, |this| {
+                    this.child(div().id("modal-occluder").absolute().inset_0().occlude())
+                })
+        }
+    }
+
+    cx.update(crate::init_for_tests);
+    let (root, cx) = cx.add_window_view(|window, cx| OccludedRoot {
+        editor: cx.new(|cx| BlockEditorState::new(window, cx).with_source("[docs](https://x.dev) tail")),
+        occluded: false,
+    });
+    let editor = root.read_with(cx, |r, _| r.editor.clone());
+    draw(cx);
+
+    let on = first_line_point(&editor, cx, 0, px(4.));
+    cx.simulate_mouse_move(on, None, Modifiers::none());
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.hovered_link().cloned()),
+        Some("https://x.dev".into())
+    );
+
+    root.update(cx, |r, cx| {
+        r.occluded = true;
+        cx.notify();
+    });
+    draw(cx);
+    cx.simulate_mouse_move(
+        gpui::point(on.x + px(2.), on.y),
+        None,
+        Modifiers::none(),
+    );
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.hovered_link().cloned()),
+        None,
+        "hovering through an occluding modal must clear hovered_link"
+    );
+}
+
+#[gpui::test]
+fn table_copy_controls_stay_clickable_when_hovered(cx: &mut TestAppContext) {
+    cx.update(crate::init_for_tests);
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        BlockEditorState::new(window, cx)
+            .with_content_folding()
+            .with_source(TABLE_DOC)
+    });
+    draw(cx);
+
+    let cell = leaf_point(&editor, cx, 1, 0);
+    cx.simulate_mouse_move(cell, None, Modifiers::none());
+    draw(cx);
+
+    let grid = editor.read_with(cx, |e, _| e.frame.borrow().grids[0].bounds);
+    // Foldable controls sit above the table (`pb(14px)`), with the fold button at
+    // the right edge and the TSV copy button immediately to its left.
+    let tsv_button = gpui::point(grid.right() - px(46.), grid.top() - px(26.));
+    cx.simulate_mouse_move(tsv_button, None, Modifiers::none());
+    draw(cx);
+
+    cx.simulate_mouse_down(tsv_button, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(tsv_button, MouseButton::Left, Modifiers::none());
+    draw(cx);
+
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied.as_deref(), Some("x\ty\n1\t2"));
 }

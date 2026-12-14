@@ -7,45 +7,86 @@
 //! frame. Everything here maps between the model's offsets and the leaf
 //! indices gpui-kit reports.
 
-use std::{collections::HashMap, ops::Range, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, ops::Range};
 
 use gpui::{Bounds, Pixels, Point, point, px, size};
 use gpui_kit::base::text::editor_host::{ColumnAlign, LeafGeometry};
 
-use super::{id::BlockId, position::BlockPosition, projection::LeafInfo};
+use super::{
+    id::BlockId,
+    position::BlockPosition,
+    projection::{LeafInfo, Snapshot},
+};
 
 /// Builds the frame from what `collect_leaf_geometry` returned.
 pub(crate) fn into_frame(
-    mut geometries: HashMap<u64, LeafGeometry>,
-    leaves: Rc<Vec<LeafInfo>>,
-    tables: &[(BlockId, Vec<BlockId>)],
+    geometries: HashMap<u64, LeafGeometry>,
+    atoms: &HashMap<BlockId, Bounds<Pixels>>,
+    previews: &HashMap<BlockId, Bounds<Pixels>>,
+    snapshot: &Snapshot,
 ) -> FrameLayout {
     let mut frame = FrameLayout::default();
-    for (table, cells) in tables {
-        let bounds = cells
-            .iter()
-            .filter_map(|cell| geometries.get(&cell.as_u64()).map(|g| g.bounds()))
-            .reduce(|a, b| a.union(&b));
-        if let Some(bounds) = bounds {
-            frame.tables.push((*table, bounds));
+    if !snapshot.cell_to_table.is_empty() {
+        let mut table_bounds: HashMap<BlockId, Bounds<Pixels>> = HashMap::new();
+        for (&key, geometry) in &geometries {
+            let Some(index) = snapshot.leaf_index_for_key(key) else {
+                continue;
+            };
+            let cell = snapshot.leaves[index].block;
+            if let Some(&table) = snapshot.cell_to_table.get(&cell) {
+                let b = geometry.bounds();
+                table_bounds
+                    .entry(table)
+                    .and_modify(|acc| *acc = acc.union(&b))
+                    .or_insert(b);
+            }
+        }
+        frame.tables.extend(table_bounds);
+    }
+    // Only measured leaves enter the frame. Order by the snapshot rank so hit
+    // testing and caret navigation still see text, atoms and previews in source order.
+    let mut measured = Vec::with_capacity(geometries.len() + atoms.len() + previews.len());
+    for (key, geometry) in geometries {
+        if let Some(index) = snapshot.leaf_index_for_key(key) {
+            measured.push((
+                index,
+                LeafGeom {
+                    info: snapshot.leaves[index],
+                    bounds: geometry.bounds(),
+                    geometry: Some(geometry),
+                    align: ColumnAlign::None,
+                },
+            ));
         }
     }
-    for info in leaves.iter() {
-        if let Some(geometry) = geometries.remove(&info.block.as_u64()) {
-            frame.index.insert(info.block, frame.leaves.len());
-            frame.leaves.push(LeafGeom {
-                info: *info,
-                geometry,
+    for (&id, &bounds) in atoms.iter().chain(previews) {
+        let Some(index) = snapshot.leaf_index(id) else {
+            continue;
+        };
+        measured.push((
+            index,
+            LeafGeom {
+                info: snapshot.leaves[index],
+                bounds,
+                geometry: None,
                 align: ColumnAlign::None,
-            });
-        }
+            },
+        ));
+    }
+    measured.sort_unstable_by_key(|(index, _)| *index);
+    frame.leaves.reserve(measured.len());
+    frame.index.reserve(measured.len());
+    for (_, leaf) in measured {
+        frame.index.insert(leaf.info.block, frame.leaves.len());
+        frame.leaves.push(leaf);
     }
     frame
 }
 
 pub(crate) struct LeafGeom {
     pub(crate) info: LeafInfo,
-    geometry: LeafGeometry,
+    geometry: Option<LeafGeometry>,
+    bounds: Bounds<Pixels>,
     /// A table cell's column alignment. Since gpui-kit 0.10 an aligned
     /// cell's text element is itself placed (centred / right) inside the
     /// cell, so `LeafGeometry` positions are where the text is painted and
@@ -54,23 +95,24 @@ pub(crate) struct LeafGeom {
 }
 
 impl LeafGeom {
+
     pub(crate) fn bounds(&self) -> Bounds<Pixels> {
-        self.geometry.bounds()
+        self.bounds
     }
 
     pub(crate) fn line_height(&self) -> Pixels {
-        self.geometry.line_height()
+        self.geometry.as_ref().map_or(self.bounds.size.height, |g| g.line_height())
     }
 
     /// Height of the caret: the font's ascent + descent (like a text
     /// input's caret), not the whole line box, which includes leading.
     pub(crate) fn caret_height(&self) -> Pixels {
-        self.geometry.caret_height()
+        self.geometry.as_ref().map_or(self.bounds.size.height.min(px(20.)), |g| g.caret_height())
     }
 
     /// Rendered index for a model offset.
     fn index(&self, offset: usize) -> usize {
-        let len = self.geometry.len();
+        let len = self.geometry.as_ref().map_or(1, |g| g.len());
         if self.info.atomic {
             if offset == 0 { 0 } else { len }
         } else {
@@ -80,22 +122,73 @@ impl LeafGeom {
 
     /// Top of the caret at `offset`, window coordinates.
     pub(crate) fn caret_point(&self, offset: usize) -> Point<Pixels> {
-        self.geometry.position_for_index(self.index(offset))
+        if self.info.atomic || self.geometry.is_none() {
+            return point(
+                if offset == 0 { self.bounds.left() } else { self.bounds.right() },
+                self.bounds.top(),
+            );
+        }
+        self.geometry
+            .as_ref()
+            .expect("text leaf geometry")
+            .position_for_index(self.index(offset))
     }
 
     /// Closest model offset for a window point.
     pub(crate) fn offset_at(&self, at: Point<Pixels>) -> usize {
-        let index = self.geometry.index_for_position(at);
-        if self.info.atomic {
-            usize::from(index * 2 > self.geometry.len().max(1))
-        } else {
-            index.min(self.info.len)
+        if self.info.atomic || self.geometry.is_none() {
+            return if at.x > self.bounds.center().x { self.info.len } else { 0 };
         }
+        let geometry = self.geometry.as_ref().expect("text leaf geometry");
+        geometry.index_for_position(at).min(self.info.len)
     }
 
     /// The inline atom drawn under `at`, as its leaf byte range.
     pub(crate) fn atom_at(&self, at: Point<Pixels>) -> Option<Range<usize>> {
-        self.geometry.atom_at(at)
+        self.geometry.as_ref()?.atom_at(at)
+    }
+
+    pub(crate) fn atom_bounds(&self, start: usize) -> Option<Bounds<Pixels>> {
+        self.geometry.as_ref()?.atom_bounds(start)
+    }
+
+    /// Visual line boxes covering `range` in window coordinates (for directional
+    /// pulse highlights and armed-structure outlines).
+    pub(crate) fn range_rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+        if self.info.atomic || self.geometry.is_none() {
+            return vec![self.bounds];
+        }
+        let line_h = self.line_height();
+        let caret_h = self.caret_height();
+        let y_pad = (line_h - caret_h) / 2.;
+        if range.is_empty() {
+            let p = self.caret_point(range.start);
+            return vec![Bounds::new(point(p.x, p.y + y_pad), size(px(4.), caret_h))];
+        }
+        let p0 = self.caret_point(range.start);
+        let p1 = self.caret_point(range.end);
+        if (p1.y - p0.y).abs() < line_h * 0.5 {
+            let left = p0.x.min(p1.x);
+            let width = (p1.x - p0.x).abs().max(px(6.));
+            return vec![Bounds::new(point(left, p0.y + y_pad), size(width, caret_h))];
+        }
+        let mut out = Vec::new();
+        let first_w = (self.bounds.right() - p0.x).max(px(6.));
+        out.push(Bounds::new(point(p0.x, p0.y + y_pad), size(first_w, caret_h)));
+        let mut y = p0.y + line_h;
+        while y + line_h * 0.5 < p1.y {
+            out.push(Bounds::new(
+                point(self.bounds.left(), y + y_pad),
+                size(self.bounds.size.width.max(px(6.)), caret_h),
+            ));
+            y += line_h;
+        }
+        let last_w = (p1.x - self.bounds.left()).max(px(6.));
+        out.push(Bounds::new(
+            point(self.bounds.left(), p1.y + y_pad),
+            size(last_w, caret_h),
+        ));
+        out
     }
 }
 
@@ -110,14 +203,103 @@ pub(crate) struct FrameLayout {
     pub(crate) grids: Vec<TableGeom>,
     /// Cell boxes by cell id, for hit-testing between cells.
     pub(crate) cell_boxes: HashMap<BlockId, Bounds<Pixels>>,
+    /// Visible viewport bounds for each scrolled table block.
+    pub(crate) table_viewports: HashMap<BlockId, Bounds<Pixels>>,
+    /// Owning table block for each cell leaf id.
+    pub(crate) cell_table: HashMap<BlockId, BlockId>,
+    /// Multi-column row bounds by `Columns` block id.
+    pub(crate) columns_boxes: HashMap<BlockId, Bounds<Pixels>>,
+    /// Individual column bounds by `Column` block id.
+    pub(crate) column_boxes: HashMap<BlockId, Bounds<Pixels>>,
+    /// Owning `Column` block id for each leaf inside a column.
+    pub(crate) leaf_column: HashMap<BlockId, BlockId>,
+    /// Owning `Columns` block id for each `Column` block id.
+    pub(crate) column_parent: HashMap<BlockId, BlockId>,
     /// The editor's content area: tables span its width, while their cells'
     /// text bounds only cover the text.
     pub(crate) content: Option<Bounds<Pixels>>,
+    /// Per-frame cached actionable block handle targets (built lazily once per frame).
+    pub(crate) handle_targets_cache: RefCell<Option<Vec<super::state::BlockHandleTarget>>>,
 }
 
 impl FrameLayout {
+    pub(crate) fn layout_html_tables(&mut self, tables: &HashMap<BlockId, super::html_table::Geometry>) {
+        for (&table, layout) in tables {
+            if layout.viewport.size.width <= px(0.) || layout.viewport.size.height <= px(0.) {
+                continue;
+            }
+            let viewport = layout.viewport;
+            self.tables.push((table, viewport));
+            self.table_viewports.insert(table, viewport);
+            self.grids.push(TableGeom {
+                table,
+                cols: layout.columns.clone(),
+                rows: layout.rows.clone(),
+                bounds: viewport,
+            });
+            for (&cell, bounds) in &layout.cells {
+                self.cell_table.insert(cell, table);
+                let visible = bounds.intersect(&viewport);
+                if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                    self.cell_boxes.insert(cell, visible);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn layout_columns(
+        &mut self,
+        doc: &super::document::EditorDocument,
+        columns_bounds: &HashMap<BlockId, Bounds<Pixels>>,
+        col_bounds: &HashMap<BlockId, Bounds<Pixels>>,
+    ) {
+        self.columns_boxes.clear();
+        self.column_boxes.clear();
+        self.leaf_column.clear();
+        self.column_parent.clear();
+        if col_bounds.is_empty() && columns_bounds.is_empty() {
+            return;
+        }
+        for (&id, &b) in columns_bounds {
+            if b.size.width > px(0.) && b.size.height > px(0.) {
+                self.columns_boxes.insert(id, b);
+            }
+        }
+        for (&col_id, &b) in col_bounds {
+            if b.size.width > px(0.) && b.size.height > px(0.) {
+                self.column_boxes.insert(col_id, b);
+                if let Some(parent) = doc.parent(col_id) {
+                    self.column_parent.insert(col_id, parent);
+                }
+            }
+        }
+        for leaf in &self.leaves {
+            let mut cur = leaf.info.block;
+            while let Some(parent) = doc.parent(cur) {
+                if self.column_boxes.contains_key(&parent) {
+                    self.leaf_column.insert(leaf.info.block, parent);
+                    break;
+                }
+                cur = parent;
+            }
+        }
+    }
+
+    pub(crate) fn column_bounds_for_block(&self, block: BlockId) -> Option<Bounds<Pixels>> {
+        if let Some(&b) = self.column_boxes.get(&block) {
+            return Some(b);
+        }
+        let col = self.leaf_column.get(&block)?;
+        self.column_boxes.get(col).copied()
+    }
+
     pub(crate) fn leaf(&self, block: BlockId) -> Option<&LeafGeom> {
         self.index.get(&block).map(|ix| &self.leaves[*ix])
+    }
+
+    pub(crate) fn table_viewport_for_block(&self, block: BlockId) -> Option<Bounds<Pixels>> {
+        let table = self.cell_table.get(&block)?;
+        self.table_viewports.get(table).copied()
     }
 
     pub(crate) fn caret_bounds(&self, pos: BlockPosition, width: Pixels) -> Option<Bounds<Pixels>> {
@@ -149,6 +331,92 @@ impl FrameLayout {
         {
             return Some(BlockPosition::new(*cell, leaf.offset_at(at)));
         }
+        if self.leaves.is_empty() {
+            return None;
+        }
+        if !self.column_boxes.is_empty() {
+            let horiz_dist = |b: Bounds<Pixels>, x: Pixels| {
+                if x < b.left() {
+                    b.left() - x
+                } else if x > b.right() {
+                    x - b.right()
+                } else {
+                    px(0.)
+                }
+            };
+            let vert_dist = |b: Bounds<Pixels>, y: Pixels| {
+                if y < b.top() {
+                    b.top() - y
+                } else if y > b.bottom() {
+                    y - b.bottom()
+                } else {
+                    px(0.)
+                }
+            };
+            // If pointer is inside a Columns container vertically, pick the column
+            // under/nearest to `at.x` and hit-test strictly within that column's leaves.
+            if let Some((&cols_id, _)) = self
+                .columns_boxes
+                .iter()
+                .find(|(_, b)| at.y >= b.top() && at.y <= b.bottom())
+            {
+                let target_col = self
+                    .column_boxes
+                    .iter()
+                    .filter(|(col_id, _)| self.column_parent.get(col_id) == Some(&cols_id))
+                    .min_by(|(_, a), (_, b)| {
+                        let da = (vert_dist(**a, at.y), horiz_dist(**a, at.x));
+                        let db = (vert_dist(**b, at.y), horiz_dist(**b, at.x));
+                        // Prefer horizontal containment first when side-by-side, else vertical (stacked).
+                        let stacked = (a.left() - b.left()).abs() < px(4.);
+                        if stacked {
+                            da.0.partial_cmp(&db.0)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| da.1.partial_cmp(&db.1).unwrap_or(std::cmp::Ordering::Equal))
+                        } else {
+                            da.1.partial_cmp(&db.1)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| da.0.partial_cmp(&db.0).unwrap_or(std::cmp::Ordering::Equal))
+                        }
+                    })
+                    .map(|(col_id, _)| *col_id);
+                if let Some(col_id) = target_col {
+                    if let Some(leaf) = self
+                        .leaves
+                        .iter()
+                        .filter(|l| self.leaf_column.get(&l.info.block) == Some(&col_id))
+                        .min_by(|a, b| {
+                            let ba = a.bounds();
+                            let bb = b.bounds();
+                            vert_dist(ba, at.y)
+                                .partial_cmp(&vert_dist(bb, at.y))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| {
+                                    horiz_dist(ba, at.x)
+                                        .partial_cmp(&horiz_dist(bb, at.x))
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                        })
+                    {
+                        return Some(BlockPosition::new(leaf.info.block, leaf.offset_at(at)));
+                    }
+                }
+            }
+            // Outside any Columns box (or empty): scan leaves in 2D (vertical distance first, then horizontal).
+            let leaf = self.leaves.iter().min_by(|a, b| {
+                let ba = a.bounds();
+                let bb = b.bounds();
+                vert_dist(ba, at.y)
+                    .partial_cmp(&vert_dist(bb, at.y))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        horiz_dist(ba, at.x)
+                            .partial_cmp(&horiz_dist(bb, at.x))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            })?;
+            return Some(BlockPosition::new(leaf.info.block, leaf.offset_at(at)));
+        }
         let last = self.leaves.len().checked_sub(1)?;
         let ix = self
             .leaves
@@ -163,7 +431,11 @@ impl FrameLayout {
     /// vertical band): the one horizontally nearest to `x`.
     fn nearest_in_band(&self, ix: usize, x: Pixels) -> usize {
         let band = self.leaves[ix].bounds();
+        let col = self.leaf_column.get(&self.leaves[ix].info.block).copied();
         let overlaps = |i: usize| {
+            if self.leaf_column.get(&self.leaves[i].info.block).copied() != col {
+                return false;
+            }
             let b = self.leaves[i].bounds();
             b.top() < band.bottom() && b.bottom() > band.top()
         };
@@ -216,30 +488,77 @@ impl FrameLayout {
             caret.y - lh * 0.5
         };
         let bounds = leaf.bounds();
-        if y >= bounds.top() && y < bounds.bottom() {
-            return Some(BlockPosition::new(
-                leaf.info.block,
-                leaf.offset_at(point(x, y)),
-            ));
+        if !leaf.info.atomic && y >= bounds.top() && y < bounds.bottom() {
+            let offset = leaf.offset_at(point(x, y));
+            // Code padding can still be inside the box after its last visual line.
+            // A hit that maps back to the same caret must continue into the next block.
+            if offset != pos.offset {
+                return Some(BlockPosition::new(leaf.info.block, offset));
+            }
         }
-        // The next leaf above/below that is not side by side with this one
-        // (skips the rest of a table row), then the nearest in its band.
         let side_by_side = |i: usize| {
             let b = self.leaves[i].bounds();
             b.top() < bounds.bottom() && b.bottom() > bounds.top()
         };
-        let mut j = ix;
-        loop {
-            j = if down {
-                Some(j + 1).filter(|j| *j < self.leaves.len())?
-            } else {
-                j.checked_sub(1)?
-            };
-            if !side_by_side(j) {
-                break;
+        let cur_col = self.leaf_column.get(&pos.block).copied();
+        let target_ix = if let Some(col_id) = cur_col {
+            // Stay inside the current column first.
+            let mut j = ix;
+            let mut in_col = None;
+            loop {
+                j = if down {
+                    if j + 1 < self.leaves.len() { j + 1 } else { break; }
+                } else if let Some(prev) = j.checked_sub(1) {
+                    prev
+                } else {
+                    break;
+                };
+                if self.leaf_column.get(&self.leaves[j].info.block) != Some(&col_id) {
+                    continue;
+                }
+                if !side_by_side(j) {
+                    in_col = Some(self.nearest_in_band(j, x));
+                    break;
+                }
             }
-        }
-        let next = &self.leaves[self.nearest_in_band(j, x)];
+            if let Some(found) = in_col {
+                found
+            } else {
+                // Exit this Columns container to the first leaf outside it.
+                let cur_cols = self.column_parent.get(&col_id).copied();
+                let mut k = ix;
+                loop {
+                    k = if down {
+                        Some(k + 1).filter(|k| *k < self.leaves.len())?
+                    } else {
+                        k.checked_sub(1)?
+                    };
+                    let other_cols = self
+                        .leaf_column
+                        .get(&self.leaves[k].info.block)
+                        .and_then(|c| self.column_parent.get(c))
+                        .copied();
+                    if other_cols != cur_cols {
+                        break;
+                    }
+                }
+                self.enter_vertical_target(k, x, down)
+            }
+        } else {
+            let mut j = ix;
+            loop {
+                j = if down {
+                    Some(j + 1).filter(|j| *j < self.leaves.len())?
+                } else {
+                    j.checked_sub(1)?
+                };
+                if !side_by_side(j) {
+                    break;
+                }
+            }
+            self.enter_vertical_target(j, x, down)
+        };
+        let next = &self.leaves[target_ix];
         let b = next.bounds();
         let y = if down {
             b.top() + next.line_height() / 2.
@@ -250,6 +569,43 @@ impl FrameLayout {
             next.info.block,
             next.offset_at(point(x, y)),
         ))
+    }
+
+    fn enter_vertical_target(&self, j: usize, x: Pixels, down: bool) -> usize {
+        if let Some(entered_col) = self.leaf_column.get(&self.leaves[j].info.block)
+            && let Some(&entered_cols) = self.column_parent.get(entered_col)
+        {
+            let horiz_dist = |b: Bounds<Pixels>| {
+                if x < b.left() {
+                    b.left() - x
+                } else if x > b.right() {
+                    x - b.right()
+                } else {
+                    px(0.)
+                }
+            };
+            if let Some((&best_col, _)) = self
+                .column_boxes
+                .iter()
+                .filter(|(c, _)| self.column_parent.get(c) == Some(&entered_cols))
+                .min_by(|(_, a), (_, b)| {
+                    horiz_dist(**a)
+                        .partial_cmp(&horiz_dist(**b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            {
+                let mut indices = self
+                    .leaves
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| self.leaf_column.get(&l.info.block) == Some(&best_col))
+                    .map(|(idx, _)| idx);
+                if let Some(idx) = if down { indices.next() } else { indices.next_back() } {
+                    return self.nearest_in_band(idx, x);
+                }
+            }
+        }
+        self.nearest_in_band(j, x)
     }
 
     /// Start or end of the visual (soft-wrapped) line holding `pos`.
@@ -297,26 +653,25 @@ impl FrameLayout {
     /// `[lead slack][cell: px_3 + text + px_3][trail slack + divider]`, the
     /// slack split by the column alignment (Left: after, Centre: both
     /// sides, Right: before) and sized in proportion to the cell width.
-    /// In a Left / None column the text element of every cell is the
-    /// cell's content box. In a Centre / Right column (gpui-kit 0.10+) each
-    /// text element shrinks to its text and is placed inside the content
-    /// box, so the column's widest text element stands for the box: it is
-    /// either at the column's natural width (which sizes the box) or wraps
-    /// and fills it. Its left edge plus the alignment's slack share gives
-    /// the column edge; the one unknown, slack per pixel of cell, comes
-    /// from the gaps between neighbouring cells. Also records each cell's
-    /// alignment.
+    /// The text element of a cell is the cell's content box, so its left
+    /// edge plus the alignment's slack share gives the column edge; the
+    /// one unknown, slack per pixel of cell, comes from the gaps between
+    /// neighbouring cells. Also records each cell's alignment.
     pub(crate) fn layout_tables(
         &mut self,
         shapes: &[TableShape],
         pad_x: Pixels,
         content_right: Option<Pixels>,
+        viewports: &HashMap<BlockId, Bounds<Pixels>>,
     ) {
         self.grids.clear();
         self.cell_boxes.clear();
+        self.cell_table.clear();
+        self.table_viewports = viewports.clone();
         for shape in shapes {
             for row in &shape.grid {
                 for (c, cell) in row.iter().enumerate() {
+                    self.cell_table.insert(*cell, shape.table);
                     let align = shape.aligns.get(c).copied().unwrap_or_default();
                     if let Some(ix) = self.index.get(cell) {
                         self.leaves[*ix].align = align;
@@ -324,8 +679,7 @@ impl FrameLayout {
                 }
             }
             let cols = shape.grid.iter().map(Vec::len).max().unwrap_or(0);
-            // Each column's content box (left, width): its widest text
-            // element (see above).
+            // Each column's content box (left, width): its widest text element.
             let mut elems: Vec<Option<(Pixels, Pixels)>> = vec![None; cols];
             for row in &shape.grid {
                 for (c, cell) in row.iter().enumerate() {
@@ -382,9 +736,6 @@ impl FrameLayout {
                     (left, right)
                 })
                 .collect();
-            // A column whose cells are all empty or short and aligned has no
-            // text element as wide as its box; meet its neighbours halfway so
-            // the columns still tile the table.
             for c in 0..cols.saturating_sub(1) {
                 let (right, next_left) = (col_spans[c].1, col_spans[c + 1].0);
                 if (right - next_left).abs() > px(0.5) {
@@ -415,21 +766,40 @@ impl FrameLayout {
             if row_spans.len() != shape.grid.len() {
                 continue;
             }
+            let viewport = viewports.get(&shape.table).copied();
             for (r, row) in shape.grid.iter().enumerate() {
                 for (c, cell) in row.iter().enumerate() {
                     let (l, rt) = col_spans[c];
                     let (t, b) = row_spans[r];
-                    self.cell_boxes
-                        .insert(*cell, Bounds::from_corners(point(l, t), point(rt, b)));
+                    let cell_bounds = Bounds::from_corners(point(l, t), point(rt, b));
+                    let visible = match viewport {
+                        Some(vp) => cell_bounds.intersect(&vp),
+                        None => cell_bounds,
+                    };
+                    if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                        self.cell_boxes.insert(*cell, visible);
+                    }
                 }
             }
             let (l, r) = (col_spans[0].0, col_spans[cols - 1].1);
             let (t, b) = (row_spans[0].0, row_spans[row_spans.len() - 1].1);
+            let raw_bounds = Bounds::from_corners(point(l - rule, t - rule), point(r + rule, b + rule));
+            let bounds = match viewport {
+                Some(vp) => {
+                    let vis_left = raw_bounds.left().max(vp.left());
+                    let vis_right = raw_bounds.right().min(vp.right()).max(vis_left);
+                    Bounds::from_corners(
+                        point(vis_left, raw_bounds.top()),
+                        point(vis_right, raw_bounds.bottom()),
+                    )
+                }
+                None => raw_bounds,
+            };
             self.grids.push(TableGeom {
                 table: shape.table,
                 cols: col_spans,
                 rows: row_spans,
-                bounds: Bounds::from_corners(point(l - rule, t - rule), point(r + rule, b + rule)),
+                bounds,
             });
         }
     }

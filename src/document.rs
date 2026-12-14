@@ -1,8 +1,7 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
-    id::BlockId,
+    id::{BlockId, FastMap},
     inline::InlineText,
     kind::{BlockKind, BlockKindData},
     order::OrderIndex,
@@ -36,20 +35,48 @@ pub(crate) struct BlockEntry {
     pub(crate) content: BlockContent,
 }
 
+/// Maximum non-structural leaf edits retained in `EditorDocument` for O(1)
+/// incremental snapshot/cache updates before falling back to a full rebuild.
+const RECENT_LEAF_EDITS_CAP: usize = 64;
+
 /// The editing model: block tree with stable ids (design §4.2, D4).
 pub(crate) struct EditorDocument {
     pub(crate) revision: u64,
+    /// Bumped only when block tree structure or block kinds change (attach/detach/SetKind).
+    pub(crate) structure_revision: u64,
+    /// Revision for the top-level cull units. Nested structure changes leave
+    /// this unchanged so the document window can retain its unit index.
+    pub(crate) frame_revision: u64,
     pub(crate) root: BlockId,
-    pub(crate) blocks: HashMap<BlockId, BlockEntry>,
+    pub(crate) blocks: FastMap<BlockId, BlockEntry>,
     pub(crate) order: OrderIndex,
     /// Set by structural steps; the order index is rebuilt at commit.
     pub(crate) structure_dirty: bool,
+    frame_dirty: bool,
     pub(crate) extensions: Arc<MarkdownExtensions>,
+    /// Definitions without a body reference remain source-only and are
+    /// appended after the rendered footnote section when serialized.
+    pub(crate) unreferenced_footnotes: Vec<String>,
+    /// True when the document currently contains a `FootnoteSection` or at
+    /// least one footnote reference link.
+    pub(crate) has_footnotes: bool,
+    /// Set by steps that touch footnote references or footnote sections so
+    /// `normalize_footnote_numbers` stays O(1) for ordinary prose edits.
+    pub(crate) footnotes_dirty: bool,
+    /// O(1) count of caret-bearing leaves currently attached in `blocks`.
+    pub(crate) leaf_count: usize,
     /// Per-block content revision, bumped for a block and all its ancestors
     /// by every step that touches it; absent means never edited. The view
     /// re-projects a top-level block only when its revision changes.
-    pub(crate) block_revisions: HashMap<BlockId, u64>,
+    pub(crate) block_revisions: FastMap<BlockId, u64>,
     edit_counter: u64,
+    /// Leaves touched by non-structural steps (`ReplaceText`/`ReplacePlain`)
+    /// in the in-flight transaction.
+    pub(crate) pending_leaf_edits: Vec<BlockId>,
+    /// Revision-tagged leaf edits since the last `structure_revision` bump.
+    /// `(from_revision_exclusive, Vec<BlockId>)` — base revision is `recent_leaf_base_rev`.
+    recent_leaf_base_rev: u64,
+    recent_leaf_edits: Vec<(u64, BlockId)>,
 }
 
 impl EditorDocument {
@@ -57,7 +84,7 @@ impl EditorDocument {
     pub(crate) fn empty(extensions: Arc<MarkdownExtensions>) -> Self {
         let root = BlockId::next();
         let paragraph = BlockId::next();
-        let mut blocks = HashMap::new();
+        let mut blocks = FastMap::default();
         blocks.insert(
             root,
             BlockEntry {
@@ -76,15 +103,26 @@ impl EditorDocument {
         );
         let mut doc = Self {
             revision: 0,
+            structure_revision: 0,
+            frame_revision: 0,
             root,
             blocks,
             order: OrderIndex::default(),
             structure_dirty: true,
+            frame_dirty: true,
             extensions,
-            block_revisions: HashMap::new(),
+            unreferenced_footnotes: Vec::new(),
+            has_footnotes: false,
+            footnotes_dirty: false,
+            leaf_count: 1,
+            block_revisions: FastMap::default(),
             edit_counter: 0,
+            pending_leaf_edits: Vec::new(),
+            recent_leaf_base_rev: 0,
+            recent_leaf_edits: Vec::new(),
         };
         doc.refresh_order();
+        doc.structure_revision = 0;
         doc
     }
 
@@ -100,6 +138,56 @@ impl EditorDocument {
 
     pub(crate) fn block_revision(&self, id: BlockId) -> u64 {
         self.block_revisions.get(&id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn record_leaf_edit(&mut self, id: BlockId) {
+        if !self.pending_leaf_edits.contains(&id) {
+            self.pending_leaf_edits.push(id);
+        }
+    }
+
+    /// Flush pending leaf edits under the current `revision` after a commit/replay.
+    pub(crate) fn finalize_leaf_edits(&mut self) {
+        if self.pending_leaf_edits.is_empty() {
+            return;
+        }
+        let rev = self.revision;
+        if self.recent_leaf_edits.len() + self.pending_leaf_edits.len() > RECENT_LEAF_EDITS_CAP {
+            self.recent_leaf_edits.clear();
+            self.recent_leaf_base_rev = rev;
+            self.pending_leaf_edits.clear();
+            return;
+        }
+        for id in self.pending_leaf_edits.drain(..) {
+            self.recent_leaf_edits.push((rev, id));
+        }
+    }
+
+    /// Returns the leaves edited strictly after `since_revision` (within the
+    /// current `structure_revision`), or `None` if history overflowed and a
+    /// full scan is required.
+    pub(crate) fn edited_leaves_since(&self, since_revision: u64) -> Option<impl Iterator<Item = BlockId> + '_> {
+        if since_revision < self.recent_leaf_base_rev {
+            return None;
+        }
+        Some(
+            self.recent_leaf_edits
+                .iter()
+                .filter(move |(rev, _)| *rev > since_revision)
+                .map(|(_, id)| *id),
+        )
+    }
+
+    /// Returns the direct child of `root` that contains (or is) `id`.
+    pub(crate) fn top_level_ancestor(&self, id: BlockId) -> Option<BlockId> {
+        let mut current = id;
+        while let Some(parent) = self.parent(current) {
+            if parent == self.root {
+                return Some(current);
+            }
+            current = parent;
+        }
+        None
     }
 
     /// Number of blocks, including the root.
@@ -193,7 +281,7 @@ impl EditorDocument {
     /// Caret leaves in document order, by walking the tree. Used inside
     /// transactions, where the order index may be stale.
     pub(crate) fn walk_leaves(&self) -> Vec<BlockId> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.leaf_count);
         let mut stack = vec![self.root];
         while let Some(id) = stack.pop() {
             match self.blocks.get(&id).map(|entry| &entry.content) {
@@ -209,6 +297,14 @@ impl EditorDocument {
         if self.structure_dirty {
             self.order = OrderIndex::build(self);
             self.structure_dirty = false;
+            self.structure_revision += 1;
+            if self.frame_dirty {
+                self.frame_revision += 1;
+                self.frame_dirty = false;
+            }
+            self.recent_leaf_edits.clear();
+            self.pending_leaf_edits.clear();
+            self.recent_leaf_base_rev = self.revision;
         }
     }
 
@@ -219,13 +315,48 @@ impl EditorDocument {
     }
 
     pub(crate) fn first_caret(&self) -> BlockPosition {
-        let leaf = self.walk_leaves().first().copied().unwrap_or(self.root);
-        BlockPosition::new(leaf, 0)
+        if !self.structure_dirty
+            && let Some(&leaf) = self.order.leaves().first()
+        {
+            return BlockPosition::new(leaf, 0);
+        }
+        let mut stack = vec![self.root];
+        while let Some(id) = stack.pop() {
+            match self.blocks.get(&id).map(|entry| &entry.content) {
+                Some(BlockContent::Children(children)) => stack.extend(children.iter().rev()),
+                Some(_) => return BlockPosition::new(id, 0),
+                None => {}
+            }
+        }
+        BlockPosition::new(self.root, 0)
+    }
+
+    pub(crate) fn first_body_caret(&self) -> BlockPosition {
+        if !self.structure_dirty
+            && let Some(&leaf) = self.order.leaves().iter().find(|&&id| {
+                !matches!(self.kind(id), Some(super::kind::BlockKindData::FrontMatter { .. }))
+            })
+        {
+            return BlockPosition::new(leaf, 0);
+        }
+        self.first_caret()
     }
 
     pub(crate) fn last_caret(&self) -> BlockPosition {
-        let leaf = self.walk_leaves().last().copied().unwrap_or(self.root);
-        BlockPosition::new(leaf, self.leaf_len(leaf).unwrap_or(0))
+        if !self.structure_dirty
+            && let Some(&leaf) = self.order.leaves().last()
+        {
+            return BlockPosition::new(leaf, self.leaf_len(leaf).unwrap_or(0));
+        }
+        let mut stack = vec![self.root];
+        while let Some(id) = stack.pop() {
+            match self.blocks.get(&id).map(|entry| &entry.content) {
+                Some(BlockContent::Children(children)) => stack.extend(children.iter()),
+                Some(_) => return BlockPosition::new(id, self.leaf_len(id).unwrap_or(0)),
+                None => {}
+            }
+        }
+        BlockPosition::new(self.root, 0)
     }
 
     /// Insert a detached subtree (keeping its ids) under `parent` at `index`.
@@ -242,8 +373,33 @@ impl EditorDocument {
         }
         children.insert(index, block.id);
         self.attach_entry(Some(parent), block);
-        self.structure_dirty = true;
+        self.mark_structure_changed(parent);
         true
+    }
+
+    /// Mark a structural edit and retain a narrower invalidation boundary for
+    /// the top-level cull units. Root children and long-list item children
+    /// change the unit list. Nested edits only affect measured heights.
+    pub(crate) fn mark_structure_changed(&mut self, parent: BlockId) {
+        self.structure_dirty = true;
+        if parent == self.root
+            || (self.path(parent).len() == 2
+                && matches!(self.kind(parent), Some(BlockKindData::List { .. })))
+        {
+            self.frame_dirty = true;
+        }
+    }
+
+    pub(crate) fn mark_kind_changed(&mut self, block: BlockId) {
+        self.structure_dirty = true;
+        let top_level = self.path(block).len() == 2;
+        let list_item = self.parent(block).is_some_and(|parent| {
+            self.path(parent).len() == 2
+                && matches!(self.kind(parent), Some(BlockKindData::List { .. }))
+        });
+        if top_level || list_item {
+            self.frame_dirty = true;
+        }
     }
 
     fn attach_entry(&mut self, parent: Option<BlockId>, block: DetachedBlock) {
@@ -255,7 +411,10 @@ impl EditorDocument {
                 }
                 BlockContent::Children(ids)
             }
-            super::step::DetachedContent::Leaf(content) => content,
+            super::step::DetachedContent::Leaf(content) => {
+                self.leaf_count += 1;
+                content
+            }
         };
         self.blocks.insert(
             block.id,
@@ -280,7 +439,7 @@ impl EditorDocument {
             return None;
         }
         let id = children.remove(index);
-        self.structure_dirty = true;
+        self.mark_structure_changed(parent);
         self.detach_entry(id)
     }
 
@@ -293,7 +452,10 @@ impl EditorDocument {
                     .filter_map(|child| self.detach_entry(child))
                     .collect(),
             ),
-            other => super::step::DetachedContent::Leaf(other),
+            other => {
+                self.leaf_count = self.leaf_count.saturating_sub(1);
+                super::step::DetachedContent::Leaf(other)
+            }
         };
         Some(DetachedBlock {
             id,
@@ -320,6 +482,11 @@ impl EditorDocument {
                     if children.is_empty() && entry.kind != BlockKindData::Root {
                         return Err(format!("empty container {:?}", entry.kind));
                     }
+                    if matches!(entry.kind, BlockKindData::Fold { .. })
+                        && !children.first().is_some_and(|c| matches!(self.kind(*c), Some(BlockKindData::Paragraph)))
+                    {
+                        return Err("fold does not start with a title paragraph".into());
+                    }
                     if let BlockKindData::List { .. } = entry.kind
                         && children
                             .iter()
@@ -331,6 +498,36 @@ impl EditorDocument {
                         && !children.first().is_some_and(|c| self.is_caret_leaf(*c))
                     {
                         return Err("list item does not start with a leaf".into());
+                    }
+                    if matches!(entry.kind, BlockKindData::Columns) {
+                        if parent != Some(self.root) {
+                            return Err("nested columns container".into());
+                        }
+                        if !(2..=super::kind::MAX_COLUMNS).contains(&children.len()) {
+                            return Err(format!("columns count {} out of bounds", children.len()));
+                        }
+                        let mut width_sum: u32 = 0;
+                        let min_w = super::kind::MIN_COLUMN_WIDTH_UNITS
+                            .min(super::kind::COLUMN_WIDTH_TOTAL / children.len() as u16);
+                        for &c in children {
+                            match self.kind(c) {
+                                Some(BlockKindData::Column { width }) => {
+                                    if *width < min_w {
+                                        return Err(format!("column width {} below minimum {}", width, min_w));
+                                    }
+                                    width_sum += *width as u32;
+                                }
+                                _ => return Err("columns holds a non-column".into()),
+                            }
+                        }
+                        if width_sum != super::kind::COLUMN_WIDTH_TOTAL as u32 {
+                            return Err(format!("column widths sum to {width_sum}, expected {}", super::kind::COLUMN_WIDTH_TOTAL));
+                        }
+                    }
+                    if matches!(entry.kind, BlockKindData::Column { .. })
+                        && !parent.is_some_and(|p| matches!(self.kind(p), Some(BlockKindData::Columns)))
+                    {
+                        return Err("column outside columns container".into());
                     }
                     stack.extend(children.iter().map(|c| (*c, Some(id))));
                 }
@@ -408,6 +605,14 @@ impl<'a> BlockRef<'a> {
         match &self.doc.get(self.id)?.content {
             BlockContent::Inline(inline) => Some(inline.text()),
             BlockContent::Plain(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The fenced code language; absent for plain code and non-code blocks.
+    pub fn code_language(&self) -> Option<&'a str> {
+        match self.doc.kind(self.id)? {
+            BlockKindData::CodeBlock { lang, .. } => lang.as_deref(),
             _ => None,
         }
     }

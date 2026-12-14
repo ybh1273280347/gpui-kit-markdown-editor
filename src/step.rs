@@ -2,11 +2,34 @@ use std::ops::Range;
 
 use super::{
     document::{BlockContent, EditorDocument},
+    footnote::REFERENCE_URL_PREFIX,
     id::BlockId,
     inline::InlineText,
     kind::BlockKindData,
     position::BlockPosition,
 };
+
+fn inline_has_footnote_ref(inline: &InlineText) -> bool {
+    inline.pieces().any(|(_, mark, _)| {
+        mark.link
+            .as_ref()
+            .is_some_and(|link| link.url.starts_with(REFERENCE_URL_PREFIX))
+    })
+}
+
+fn detached_has_footnote(block: &DetachedBlock) -> bool {
+    if matches!(
+        block.kind,
+        BlockKindData::FootnoteSection | BlockKindData::Footnote { .. }
+    ) {
+        return true;
+    }
+    match &block.content {
+        DetachedContent::Children(children) => children.iter().any(detached_has_footnote),
+        DetachedContent::Leaf(BlockContent::Inline(inline)) => inline_has_footnote_ref(inline),
+        DetachedContent::Leaf(_) => false,
+    }
+}
 
 /// A subtree taken out of the document. It keeps its ids, so undoing a
 /// removal brings back the same `BlockId`s (design §5.1).
@@ -138,9 +161,11 @@ impl Step {
     pub(crate) fn apply(&self, doc: &mut EditorDocument) -> Result<(Step, StepMap), StepError> {
         let result = self.apply_inner(doc)?;
         let touched = match self {
-            Self::ReplaceText { block, .. }
-            | Self::SetKind { block, .. }
-            | Self::ReplacePlain { block, .. } => *block,
+            Self::ReplaceText { block, .. } | Self::ReplacePlain { block, .. } => {
+                doc.record_leaf_edit(*block);
+                *block
+            }
+            Self::SetKind { block, .. } => *block,
             Self::InsertBlocks { parent, .. } | Self::RemoveBlocks { parent, .. } => *parent,
         };
         doc.touch(touched);
@@ -165,7 +190,12 @@ impl Step {
                 {
                     return Err(StepError::OutOfRange);
                 }
+                let insert_has_fn = inline_has_footnote_ref(insert);
                 let removed = inline.replace(range.clone(), insert.clone());
+                if insert_has_fn || inline_has_footnote_ref(&removed) {
+                    doc.has_footnotes = true;
+                    doc.footnotes_dirty = true;
+                }
                 let inverse = Step::ReplaceText {
                     block: *block,
                     range: range.start..range.start + insert.len(),
@@ -189,10 +219,16 @@ impl Step {
                 if *index > doc.children(*parent).len() {
                     return Err(StepError::OutOfRange);
                 }
+                let touches_fn = doc.kind(*parent) == Some(&BlockKindData::FootnoteSection)
+                    || blocks.iter().any(detached_has_footnote);
                 for (ix, block) in blocks.iter().enumerate() {
                     if !doc.attach(*parent, index + ix, block.clone()) {
                         return Err(StepError::OutOfRange);
                     }
+                }
+                if touches_fn {
+                    doc.has_footnotes = true;
+                    doc.footnotes_dirty = true;
                 }
                 let inverse = Step::RemoveBlocks {
                     parent: *parent,
@@ -213,6 +249,11 @@ impl Step {
                         doc.detach(*parent, range.start)
                             .ok_or(StepError::OutOfRange)?,
                     );
+                }
+                if doc.kind(*parent) == Some(&BlockKindData::FootnoteSection)
+                    || removed.iter().any(detached_has_footnote)
+                {
+                    doc.footnotes_dirty = true;
                 }
                 let mut ids = Vec::new();
                 for block in &removed {
@@ -264,7 +305,17 @@ impl Step {
                     return Err(StepError::KindMismatch);
                 }
                 let prev = std::mem::replace(&mut entry.kind, kind.clone());
-                doc.structure_dirty = true;
+                if matches!(
+                    prev,
+                    BlockKindData::FootnoteSection | BlockKindData::Footnote { .. }
+                ) || matches!(
+                    kind,
+                    BlockKindData::FootnoteSection | BlockKindData::Footnote { .. }
+                ) {
+                    doc.has_footnotes = true;
+                    doc.footnotes_dirty = true;
+                }
+                doc.mark_kind_changed(*block);
                 Ok((
                     Step::SetKind {
                         block: *block,

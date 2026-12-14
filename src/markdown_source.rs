@@ -7,7 +7,8 @@
 //! here so the host API of gpui-kit stays small.
 
 use gpui::Hsla;
-use gpui_kit::base::text::editor_host::{TextMark, TextScript};
+use gpui_kit::base::text::editor_host::TextMark;
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 /// Delimiter-safe shared writer seam for links, references and images.
 pub(crate) fn markdown_destination(value: &str) -> String {
@@ -106,6 +107,17 @@ impl MarkdownSource {
             self.push_marked(text, mark);
             return;
         }
+        // Fast path: most literal runs contain no Markdown-special ASCII bytes.
+        let needs_escape_or_url = text.bytes().any(|b| {
+            matches!(
+                b,
+                b'\n' | b'\\' | b'`' | b'*' | b'_' | b'[' | b']' | b'<' | b'>' | b'~' | b'$' | b'&' | b'|' | b':'
+            )
+        });
+        if !needs_escape_or_url {
+            self.push_marked(text, mark);
+            return;
+        }
         let mut escaped = String::with_capacity(text.len());
         let mut urls = url_spans(text).into_iter().peekable();
         let mut prev: Option<char> = None;
@@ -177,14 +189,20 @@ impl MarkdownSource {
                 ..Default::default()
             });
         }
-        if let Some(script) = mark.script {
+        if let Some(color) = mark.color {
             layers.push(TextMark {
-                script: Some(script),
+                color: Some(color),
                 ..Default::default()
             });
         }
         if mark.underline {
             layers.push(TextMark::default().underline());
+        }
+        if let Some(script) = mark.script {
+            layers.push(TextMark {
+                script: Some(script),
+                ..Default::default()
+            });
         }
         if mark.strikethrough {
             layers.push(TextMark::default().strikethrough());
@@ -328,13 +346,16 @@ fn wrap_layer(
     } else {
         ("", content, "")
     };
-    let wrapped = match mark.highlight {
-        Some(color) if options.highlight_as_html && !core.is_empty() => {
+    let wrapped = match (mark.highlight, mark.color) {
+        (Some(color), _) if options.highlight_as_html && !core.is_empty() => {
             if color == default_highlight_color() {
                 format!("<mark>{core}</mark>")
             } else {
                 format!("<mark color=\"{}\">{core}</mark>", hex_color(color))
             }
+        }
+        (_, Some(color)) if !core.is_empty() => {
+            format!("<span style=\"color: {}\">{core}</span>", hex_color(color))
         }
         _ if options.hoist_whitespace
             && (mark.bold || mark.italic || mark.strikethrough)
@@ -358,16 +379,37 @@ fn wrap_layer(
     format!("{lead}{wrapped}{trail}")
 }
 
+/// CommonMark Unicode punctuation character: ASCII punctuation or Unicode
+/// General Category `P` (Punctuation) / `S` (Symbol).
+fn is_commonmark_punctuation(ch: char) -> bool {
+    ch.is_ascii_punctuation()
+        || matches!(
+            get_general_category(ch),
+            GeneralCategory::ConnectorPunctuation
+                | GeneralCategory::DashPunctuation
+                | GeneralCategory::OpenPunctuation
+                | GeneralCategory::ClosePunctuation
+                | GeneralCategory::InitialPunctuation
+                | GeneralCategory::FinalPunctuation
+                | GeneralCategory::OtherPunctuation
+                | GeneralCategory::MathSymbol
+                | GeneralCategory::CurrencySymbol
+                | GeneralCategory::ModifierSymbol
+                | GeneralCategory::OtherSymbol
+        )
+}
+
 /// Whether delimiters around `core` would be left-flanking at the start and
 /// right-flanking at the end, given the characters outside.
 fn delimiters_flank(before: Option<char>, core: &str, after: Option<char>) -> bool {
-    let weak =
-        |ch: Option<char>| ch.is_none_or(|ch| ch.is_whitespace() || ch.is_ascii_punctuation());
+    let weak = |ch: Option<char>| {
+        ch.is_none_or(|ch| ch.is_whitespace() || is_commonmark_punctuation(ch))
+    };
     let (Some(first), Some(last)) = (core.chars().next(), core.chars().last()) else {
         return true;
     };
-    let opens = !first.is_whitespace() && (!first.is_ascii_punctuation() || weak(before));
-    let closes = !last.is_whitespace() && (!last.is_ascii_punctuation() || weak(after));
+    let opens = !first.is_whitespace() && (!is_commonmark_punctuation(first) || weak(before));
+    let closes = !last.is_whitespace() && (!is_commonmark_punctuation(last) || weak(after));
     opens && closes
 }
 
@@ -396,13 +438,17 @@ fn wrap_with_mark(text: &str, mark: &TextMark) -> String {
         out = format!("<u>{}</u>", out);
     }
     if let Some(script) = mark.script {
-        // Markdown has no syntax for these either; write the inline HTML
-        // gpui-kit reads them from.
-        let tag = match script {
-            TextScript::Super => "sup",
-            TextScript::Sub => "sub",
+        out = match script {
+            gpui_kit::base::text::editor_host::TextScript::Super => {
+                format!("<sup>{}</sup>", out)
+            }
+            gpui_kit::base::text::editor_host::TextScript::Sub => {
+                format!("<sub>{}</sub>", out)
+            }
         };
-        out = format!("<{tag}>{out}</{tag}>");
+    }
+    if let Some(color) = mark.color {
+        out = format!("<span style=\"color: {}\">{}</span>", hex_color(color), out);
     }
     if mark.highlight.is_some() {
         out = format!("=={}==", out);
@@ -462,6 +508,9 @@ struct UrlSpan {
 /// autolink literals leave trailing punctuation as literal text that can only
 /// close emphasis that nothing opens.
 fn url_spans(text: &str) -> Vec<UrlSpan> {
+    if !text.contains("://") {
+        return Vec::new();
+    }
     let mut spans = Vec::new();
     let mut prev: Option<char> = None;
     let mut ix = 0;

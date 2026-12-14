@@ -44,13 +44,18 @@
 extern crate gpui_kit as gpui;
 
 mod command;
+mod code_preview;
+mod code_ui;
 mod cull;
 mod direct;
 mod document;
 mod editor;
 mod element;
 mod frame;
+mod footnote;
 mod host;
+mod html_table;
+mod html_table_model;
 mod id;
 mod import;
 mod inline;
@@ -58,6 +63,7 @@ mod input_rule;
 mod kind;
 mod markdown_source;
 mod marks;
+mod math;
 mod order;
 mod position;
 mod projection;
@@ -79,17 +85,23 @@ mod tests;
 pub mod component;
 mod toolbar;
 
-pub use command::{CommandError, EditorCommand};
+pub use command::{BlockDropTarget, BlockTurnTarget, CommandError, EditorCommand};
 pub use document::{BlockRef, DocumentRef};
 pub use editor::BlockEditorModel;
 pub use element::BlockEditor;
 pub use gpui_kit::base::text::editor_host::ColumnAlign;
 pub use input_rule::InputRule;
+pub use import::{FrontMatterSource, split_frontmatter};
+pub use math::{StreamingMath, normalize_math};
 /// Shows or hides the optional toolbar. Unbound by default; bind it in the
 /// `"BlockEditor"` key context, e.g. `KeyBinding::new("cmd-shift-t", ToggleToolbar, Some("BlockEditor"))`.
-pub use state::ToggleToolbar;
-pub use state::{BlockEditorEvent, BlockEditorState, ClipboardPolicy, PasteRequest, SubmitPolicy};
-pub use style::BlockEditorStyle;
+pub use state::{
+    BlockEditorEvent, BlockEditorPerfStats, BlockEditorState, BlockHandleTarget, ClipboardPolicy,
+    EditImageCaption, EditLink, HoveredLinkInfo, PasteRequest, SubmitPolicy, ToggleBold,
+    ToggleCode, ToggleHighlight, ToggleItalic, ToggleStrikethrough, ToggleToolbar,
+    ToggleUnderline, image_caption_font_size,
+};
+pub use style::{BlockEditorStyle, CalloutStyle, callout_container, callout_header};
 pub use table::{TableEdit, TableLine};
 pub use toolbar::EditorToolbar;
 

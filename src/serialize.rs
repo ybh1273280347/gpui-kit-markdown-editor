@@ -7,12 +7,13 @@ use super::{
     document::{AtomData, BlockContent, EditorDocument},
     id::BlockId,
     inline::{InlineAtom, InlineText},
-    kind::BlockKindData,
+    kind::{BlockKindData, FoldSyntax},
+    footnote::{BACKREF_URL_PREFIX, REFERENCE_URL_PREFIX},
 };
 use crate::markdown_source::{
     MarkdownSource, MarkdownSourceOptions, markdown_destination, markdown_title,
 };
-use gpui_kit::base::text::editor_host::ColumnAlign;
+use gpui_kit::base::text::editor_host::{ColumnAlign, TextMark};
 
 pub(crate) fn editor_source_options() -> MarkdownSourceOptions {
     MarkdownSourceOptions {
@@ -22,16 +23,39 @@ pub(crate) fn editor_source_options() -> MarkdownSourceOptions {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn serialize(doc: &EditorDocument) -> String {
     block(doc, doc.root)
 }
 
 pub(crate) fn join_blocks(doc: &EditorDocument, ids: &[BlockId]) -> String {
+    if let Some((&first, rest)) = ids.split_first()
+        && let Some(BlockKindData::FrontMatter { closing, .. }) = doc.kind(first)
+    {
+        let mut source = block(doc, first);
+        if !rest.is_empty() {
+            // The front matter already owns its original separator. Only add one
+            // when editing introduces a body after an EOF closing fence.
+            source.push_str(frontmatter_body_separator(closing));
+            source.push_str(&join_blocks(doc, rest));
+        }
+        return source;
+    }
     render_children(doc, ids)
         .into_iter()
         .map(|(_, text)| text)
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+pub(crate) fn frontmatter_body_separator(closing: &str) -> &'static str {
+    if closing.ends_with('\n') {
+        ""
+    } else if closing.contains('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    }
 }
 
 /// Empty paragraphs are editing boundaries, especially at the end of a draft.
@@ -40,13 +64,13 @@ fn render_children(doc: &EditorDocument, ids: &[BlockId]) -> Vec<(BlockId, Strin
     ids.iter().map(|id| (*id, block(doc, *id))).collect()
 }
 
-fn block(doc: &EditorDocument, id: BlockId) -> String {
+pub(crate) fn block(doc: &EditorDocument, id: BlockId) -> String {
     let Some(entry) = doc.get(id) else {
         return String::new();
     };
     let children = doc.children(id);
     match (&entry.kind, &entry.content) {
-        (BlockKindData::Root, _) => join_blocks(doc, children),
+        (BlockKindData::Root, _) => root_source(doc, children),
         (BlockKindData::Paragraph, BlockContent::Inline(inline)) => inline_markdown(inline),
         (BlockKindData::Heading { level }, BlockContent::Inline(inline)) => {
             let text = inline_markdown(inline);
@@ -67,6 +91,90 @@ fn block(doc: &EditorDocument, id: BlockId) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n"),
+        (BlockKindData::Alert { name }, _) => {
+            let body = join_blocks(doc, children);
+            let mut result = format!("> [!{}]", name.to_ascii_uppercase());
+            for line in body.lines() {
+                result.push('\n');
+                result.push('>');
+                if !line.is_empty() {
+                    result.push(' ');
+                    result.push_str(line);
+                }
+            }
+            result
+        }
+        (BlockKindData::Fold { syntax, initially_open }, _) => {
+            let title = children.first().map(|id| block(doc, *id)).unwrap_or_default();
+            let body = join_blocks(doc, children.get(1..).unwrap_or_default());
+            match syntax {
+                FoldSyntax::Details { opening, summary_opening } => {
+                    if body.is_empty() {
+                        format!("{opening}\n{summary_opening}{title}</summary>\n</details>")
+                    } else {
+                        format!("{opening}\n{summary_opening}{title}</summary>\n\n{body}\n\n</details>")
+                    }
+                }
+                FoldSyntax::Alert { name } => {
+                    let marker = if *initially_open { '+' } else { '-' };
+                    let mut result = format!("> [!{}]{marker}", name.to_ascii_uppercase());
+                    if !title.is_empty() {
+                        result.push(' ');
+                        result.push_str(&title.replace('\n', " "));
+                    }
+                    for line in body.lines() {
+                        result.push('\n');
+                        result.push('>');
+                        if !line.is_empty() {
+                            result.push(' ');
+                            result.push_str(line);
+                        }
+                    }
+                    result
+                }
+            }
+        }
+        (BlockKindData::Columns, _) => {
+            let rendered_cols: Vec<String> = children.iter().map(|c| block(doc, *c)).collect();
+            let inner = rendered_cols.join("\n\n");
+            let outer_colons = (max_leading_colon_run(&inner) + 1).max(4);
+            let fence = ":".repeat(outer_colons);
+            if inner.is_empty() {
+                format!("{fence} {{.columns}}\n{fence}")
+            } else {
+                format!("{fence} {{.columns}}\n\n{inner}\n\n{fence}")
+            }
+        }
+        (BlockKindData::Column { width }, _) => {
+            let body = join_blocks(doc, children);
+            let colons = (max_leading_colon_run(&body) + 1).max(3);
+            let fence = ":".repeat(colons);
+            let width_attr = format_column_width(*width);
+            if body.is_empty() {
+                format!("{fence} {{.column width=\"{width_attr}\"}}\n{fence}")
+            } else {
+                format!("{fence} {{.column width=\"{width_attr}\"}}\n\n{body}\n\n{fence}")
+            }
+        }
+        (BlockKindData::FootnoteSection, _) => join_blocks(doc, children),
+        (BlockKindData::Footnote { identifier }, _) => {
+            let body = join_blocks(doc, children);
+            let mut lines = body.lines();
+            let first = lines.next().unwrap_or_default();
+            let mut result = format!("[^{identifier}]:");
+            if !first.is_empty() {
+                result.push(' ');
+                result.push_str(first);
+            }
+            for line in lines {
+                result.push('\n');
+                if !line.is_empty() {
+                    result.push_str("    ");
+                    result.push_str(line);
+                }
+            }
+            result
+        }
         (BlockKindData::List { ordered, start }, _) => {
             let loose = children.iter().any(|item| {
                 matches!(
@@ -74,25 +182,19 @@ fn block(doc: &EditorDocument, id: BlockId) -> String {
                     Some(BlockKindData::ListItem { spread: true, .. })
                 )
             });
-            // An item with no content has no stable Markdown form (`-` under
-            // a paragraph reads as a setext underline); skip it.
-            children
-                .iter()
-                .map(|item| (*item, list_item(doc, *item, "- ")))
-                // Bare empty items also retain a caret/editing boundary.
-                .enumerate()
-                .map(|(ix, (item, text))| {
-                    if *ordered {
-                        let marker = format!("{}. ", start.unwrap_or(1) as usize + ix);
-                        // Render with the actual marker width so continuation
-                        // indentation remains correct for multi-digit lists.
-                        list_item(doc, item, &marker)
-                    } else {
-                        text
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(if loose { "\n\n" } else { "\n" })
+            // Bare empty items also retain a caret/editing boundary.
+            let mut items = Vec::with_capacity(children.len());
+            for (ix, &item) in children.iter().enumerate() {
+                if *ordered {
+                    let marker = format!("{}. ", start.unwrap_or(1) as usize + ix);
+                    // Render with the actual marker width so continuation
+                    // indentation remains correct for multi-digit lists.
+                    items.push(list_item(doc, item, &marker));
+                } else {
+                    items.push(list_item(doc, item, "- "));
+                }
+            }
+            items.join(if loose { "\n\n" } else { "\n" })
         }
         (BlockKindData::ListItem { .. }, _) => list_item(doc, id, "- "),
         (BlockKindData::CodeBlock { lang, meta }, BlockContent::Plain(code)) => {
@@ -112,6 +214,15 @@ fn block(doc: &EditorDocument, id: BlockId) -> String {
             let fence = delimiter.to_string().repeat(longest.max(2) + 1);
             format!("{fence}{info}\n{code}\n{fence}")
         }
+        (BlockKindData::FrontMatter { opening, yaml_ending, closing }, BlockContent::Plain(yaml)) => {
+            let ending = if yaml_ending.is_empty() && !yaml.is_empty() {
+                if opening.ends_with("\r\n") { "\r\n" } else { "\n" }
+            } else {
+                yaml_ending.as_ref()
+            };
+            format!("{opening}{yaml}{ending}{closing}")
+        }
+        (BlockKindData::HtmlTable(source), _) => super::html_table_model::write(doc, id, source),
         (BlockKindData::Table { aligns }, _) => {
             let mut lines = Vec::new();
             for (row_ix, row) in children.iter().enumerate() {
@@ -175,6 +286,39 @@ fn block(doc: &EditorDocument, id: BlockId) -> String {
         // Documented lossiness: `Unknown` has no source to write back.
         _ => String::new(),
     }
+}
+
+fn format_column_width(width: u16) -> String {
+    if width % 10 == 0 {
+        format!("{}%", width / 10)
+    } else {
+        format!("{}.{}%", width / 10, width % 10)
+    }
+}
+
+fn max_leading_colon_run(text: &str) -> usize {
+    text.lines()
+        .map(|line| {
+            let trimmed = line.trim_start_matches(' ');
+            if line.len() - trimmed.len() <= 3 && trimmed.starts_with(":::") {
+                trimmed.bytes().take_while(|&b| b == b':').count()
+            } else {
+                0
+            }
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn root_source(doc: &EditorDocument, children: &[BlockId]) -> String {
+    let mut source = join_blocks(doc, children);
+    for raw in &doc.unreferenced_footnotes {
+        if !source.is_empty() {
+            source.push_str("\n\n");
+        }
+        source.push_str(raw);
+    }
+    source
 }
 
 /// A list item with continuation lines indented by the marker width.
@@ -249,8 +393,36 @@ fn list_item(doc: &EditorDocument, item: BlockId, marker: &str) -> String {
 pub(crate) fn inline_markdown(inline: &InlineText) -> String {
     let mut source = MarkdownSource::with_options(editor_source_options());
     for (range, marks, atom) in inline.pieces() {
+        if let Some(link) = &marks.link {
+            if link.url.starts_with(REFERENCE_URL_PREFIX)
+                && let Some(identifier) = &link.identifier
+            {
+                source.push_marked(&format!("[^{identifier}]"), &TextMark::default());
+                continue;
+            }
+            if link.url.starts_with(BACKREF_URL_PREFIX) {
+                continue;
+            }
+        }
         match atom {
             Some(InlineAtom::Custom(node)) => source.push_marked(&custom_markdown(node), marks),
+            Some(InlineAtom::Image(image)) if image.width.is_some() || image.height.is_some() => {
+                // Markdown destinations carry no dimensions. Use the existing HTML
+                // image syntax so the same size is available after reopening.
+                let mut html = format!("<img src=\"{}\"", image_attribute(&image.url));
+                for (name, value) in [("alt", &image.alt), ("title", &image.title)] {
+                    if let Some(value) = value {
+                        html.push_str(&format!(" {name}=\"{}\"", image_attribute(value)));
+                    }
+                }
+                for (name, value) in [("width", image.width), ("height", image.height)] {
+                    if let Some(value) = value {
+                        html.push_str(&format!(" {name}=\"{value}\""));
+                    }
+                }
+                html.push_str(" />");
+                source.push_marked(&html, marks);
+            }
             Some(InlineAtom::Image(image)) => {
                 let alt = image.alt.as_deref().unwrap_or_default();
                 let markdown = match &image.title {
@@ -268,26 +440,47 @@ pub(crate) fn inline_markdown(inline: &InlineText) -> String {
     }
     // Markdown drops a paragraph's edge whitespace; leaving it in would shift
     // the content column of a list item.
-    source
-        .finish()
+    let mut finished = source.finish();
+    if !finished.contains('\n') {
+        if let Some(offset) = line_start_escape_offset(&finished) {
+            finished.insert(offset, '\\');
+        }
+        return finished;
+    }
+    finished
         .split('\n')
         .map(escape_line_start)
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-fn escape_line_start(line: &str) -> String {
+fn line_start_escape_offset(line: &str) -> Option<usize> {
     let trimmed = line.trim_start();
-    let lead = &line[..line.len() - trimmed.len()];
-    let first = trimmed.chars().next();
-    if matches!(first, Some('#' | '-' | '+' | '=')) {
-        return format!("{lead}\\{trimmed}");
+    let leading = line.len() - trimmed.len();
+    if trimmed.starts_with(['#', '-', '+', '=']) {
+        return Some(leading);
     }
-    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
-    if digits > 0 && matches!(trimmed[digits..].chars().next(), Some('.' | ')')) {
-        return format!("{lead}{}\\{}", &trimmed[..digits], &trimmed[digits..]);
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0 && matches!(trimmed.as_bytes().get(digits), Some(b'.' | b')')))
+        .then_some(leading + digits)
+}
+
+fn image_attribute(value: &str) -> String {
+    value.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('|', "&#124;")
+        .replace('\n', "&#10;")
+        .replace('\r', "&#13;")
+}
+
+fn escape_line_start(line: &str) -> String {
+    let mut escaped = line.to_owned();
+    if let Some(offset) = line_start_escape_offset(line) {
+        escaped.insert(offset, '\\');
     }
-    line.to_string()
+    escaped
 }
 
 /// The Markdown a custom node round-trips as: its own Markdown when it has

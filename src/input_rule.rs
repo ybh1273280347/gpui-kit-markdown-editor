@@ -18,7 +18,9 @@ pub(crate) enum RuleKind {
     CodeFence,
     HorizontalRule,
     InlineMarks,
+    Math,
     Link,
+    Footnote,
     Table,
 }
 
@@ -56,9 +58,17 @@ impl InputRule {
     pub const fn inline_marks() -> Self {
         Self(RuleKind::InlineMarks)
     }
+    /// A completed `$…$`, `$$…$$`, `\(…\)` or `\[…\]` becomes a plugin atom.
+    pub const fn math() -> Self {
+        Self(RuleKind::Math)
+    }
     /// `[text](url)` on the closing `)`: `text` with a link mark.
     pub const fn link() -> Self {
         Self(RuleKind::Link)
+    }
+    /// `[^identifier]` on the closing `]`: a numbered footnote reference.
+    pub const fn footnote() -> Self {
+        Self(RuleKind::Footnote)
     }
 
     /// `| a | b |` then Enter at the end of a paragraph: a table whose
@@ -78,7 +88,9 @@ impl InputRule {
             Self::code_fence(),
             Self::horizontal_rule(),
             Self::inline_marks(),
+            Self::math(),
             Self::link(),
+            Self::footnote(),
             Self::table(),
         ]
     }

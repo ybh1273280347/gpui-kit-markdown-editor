@@ -17,7 +17,7 @@ use gpui_kit::component::{
 use crate::{BlockEditorState, BlockKind, EditorCommand, MarkKind, MarkState};
 
 // Lucide icons (ISC, see assets/icons/LICENSE-LUCIDE), copied from the
-// gpui-kit-assets catalog (unchanged in 0.10) and embedded as bytes (`Icon::data`) so apps
+// gpui-kit-assets 0.9 catalog and embedded as bytes (`Icon::data`) so apps
 // need no asset-source wiring for the toolbar.
 const ICON_BOLD: &[u8] = include_bytes!("../assets/icons/bold.svg");
 const ICON_ITALIC: &[u8] = include_bytes!("../assets/icons/italic.svg");
@@ -58,6 +58,7 @@ const STYLES: &[(&str, BlockKind)] = &[
 pub(crate) fn style_label(kind: Option<BlockKind>) -> &'static str {
     match kind {
         Some(BlockKind::CodeBlock) => "Code block",
+        Some(BlockKind::FrontMatter) => "Front Matter",
         Some(BlockKind::Heading { level: 5 }) => "Heading 5",
         Some(BlockKind::Heading { level: 6 }) => "Heading 6",
         Some(kind) => STYLES
