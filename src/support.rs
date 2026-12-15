@@ -224,16 +224,16 @@ pub(crate) struct ViewportGlide {
 }
 
 impl ViewportGlide {
-    const SETTLE_EPS: f32 = 0.35;
-    /// Critically damped wheel spring angular frequency (rad/s): ~85% settled
-    /// at 100ms, ~95% at 150ms, zero overshoot across all refresh rates.
-    const WHEEL_SPRING_FREQ: f32 = 28.0;
+    const SETTLE_EPS: f32 = 0.5;
+    /// Critically damped wheel spring angular frequency (rad/s): Chrome-like
+    /// snappy ease-out (~81% at 50ms, ~96.5% at 100ms, ~155ms settle, zero overshoot).
+    const WHEEL_SPRING_FREQ: f32 = 38.0;
     /// Initial monotonic velocity kick fraction (`0 < alpha <= 1`) from rest so
-    /// Frame 1 responds immediately while guaranteeing zero overshoot.
-    const WHEEL_INITIAL_KICK: f32 = 0.5;
+    /// Frame 1 responds crisply while guaranteeing zero overshoot.
+    const WHEEL_INITIAL_KICK: f32 = 0.85;
     /// Small initial time lead when starting a fresh wheel glide from rest so
     /// Frame 1 moves visibly instead of waiting an extra frame at elapsed=0.
-    const WHEEL_INITIAL_LEAD: Duration = Duration::from_millis(8);
+    const WHEEL_INITIAL_LEAD: Duration = Duration::from_millis(10);
     /// Snappy follow for caret reveal while typing or arrowing.
     pub(crate) const FOLLOW_DURATION: Duration = Duration::from_millis(210);
     /// Smooth cubic ease-in-out pull for explicit jumps (outline, search, annotations).
