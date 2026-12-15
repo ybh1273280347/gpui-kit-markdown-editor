@@ -1312,6 +1312,36 @@ fn reveal_without_scroll_handle_is_a_noop(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn set_code_language_does_not_reveal_offscreen_caret(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "top paragraph\n\n```python\nprint(1)\n```");
+    caret_at(&editor, cx, 0, 0);
+    draw(cx);
+    let code_block = editor.read_with(cx, |e, _| {
+        e.model()
+            .document()
+            .leaves()
+            .iter()
+            .copied()
+            .find(|&id| e.model().document().block(id).and_then(|b| b.code_language()).is_some())
+            .expect("code block")
+    });
+    editor.update(cx, |e, cx| {
+        e.set_code_language(code_block, Some("rust".into()), cx);
+    });
+    assert!(editor.read_with(cx, |e, _| !e.reveal.get()));
+    assert_eq!(
+        editor.read_with(cx, |e, _| {
+            e.model()
+                .document()
+                .block(code_block)
+                .and_then(|b| b.code_language())
+                .map(str::to_owned)
+        }),
+        Some("rust".to_owned()),
+    );
+}
+
+#[gpui::test]
 fn code_fence_input_rule_and_code_editing(cx: &mut TestAppContext) {
     let (editor, cx) = open(cx, "");
     type_text(cx, "```rust");

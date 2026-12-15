@@ -3750,9 +3750,14 @@ impl BlockEditorState {
         } else {
             self.reset_code_preview_selection();
         }
-        self.reveal_selection_folds();
+        // Metadata-only changes triggered from a block's header (e.g. code
+        // language picker) do not move the caret; revealing an off-screen caret
+        // would jump the viewport away from the block the user just updated.
+        if !matches!(origin, EditOrigin::Command("code_language")) {
+            self.reveal_selection_folds();
+            self.reveal.set(true);
+        }
         self.goal_x = None;
-        self.reveal.set(true);
         self.pause_blink(cx);
         cx.emit(BlockEditorEvent::Changed {
             revision: self.model.revision(),
