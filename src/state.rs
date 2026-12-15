@@ -4253,28 +4253,7 @@ impl BlockEditorState {
     /// Start or end of the visual (soft-wrapped) line holding `head`; the
     /// leaf's edge when it has no geometry.
     fn visual_line_edge(&self, head: BlockPosition, end: bool) -> BlockPosition {
-        let visual = self.frame.borrow().line_edge(head, end);
-        // End at a soft wrap: the line's end index is also the next line's
-        // start, where the caret would draw. Stay before the wrap point.
-        let visual = visual.map(|pos| {
-            if !end || pos.block != head.block {
-                return pos;
-            }
-            let frame = self.frame.borrow();
-            let (Some(leaf), Some(inline)) =
-                (frame.leaf(pos.block), self.model.doc.inline(pos.block))
-            else {
-                return pos;
-            };
-            let line_y = leaf.caret_point(head.offset).y;
-            if pos.offset < inline.len() && leaf.caret_point(pos.offset).y > line_y {
-                let prev = inline.prev_grapheme(pos.offset).unwrap_or(pos.offset);
-                BlockPosition::new(pos.block, prev)
-            } else {
-                pos
-            }
-        });
-        let target = visual.unwrap_or_else(|| {
+        let target = self.frame.borrow().line_edge(head, end).unwrap_or_else(|| {
             let offset = if end {
                 self.model.doc.leaf_len(head.block).unwrap_or(0)
             } else {

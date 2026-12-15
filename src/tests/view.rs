@@ -8,7 +8,9 @@ use gpui::{
 };
 
 use crate::support::secondary_modifier;
-use crate::{BlockEditor, BlockEditorState, BlockKind, BlockPosition, BlockSelection};
+use crate::{
+    Affinity, BlockEditor, BlockEditorState, BlockKind, BlockPosition, BlockSelection,
+};
 
 struct Root(Entity<BlockEditorState>);
 
@@ -1268,18 +1270,25 @@ fn end_at_soft_wrap_stays_on_the_visual_line(cx: &mut TestAppContext) {
     caret_at(&editor, cx, 0, 0);
     draw(cx);
     keys(cx, "end");
-    let (line_top, caret_top, offset) = editor.read_with(cx, |e, _| {
+    let (line_top, caret_top, next_line_top, offset, affinity) = editor.read_with(cx, |e, _| {
         let f = e.frame.borrow();
         let c = e.model().caret().unwrap();
         let leaf = f.leaf(c.block).unwrap();
         (
             leaf.caret_point(0).y,
+            leaf.caret_point_with_affinity(c.offset, c.affinity).y,
             leaf.caret_point(c.offset).y,
             c.offset,
+            c.affinity,
         )
     });
     assert!(offset > 0 && offset < long.trim_end().len(), "{offset}");
+    assert_eq!(affinity, Affinity::Upstream);
     assert_eq!(caret_top, line_top, "End stays on the first visual line");
+    assert!(
+        next_line_top > line_top,
+        "the soft-wrap offset starts the next visual line"
+    );
     keys(cx, "home");
     assert_eq!(caret_leaf(&editor, cx), Some(0));
     assert_eq!(

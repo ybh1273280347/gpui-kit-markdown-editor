@@ -10,13 +10,29 @@
 use std::{cell::RefCell, collections::HashMap, ops::Range};
 
 use gpui::{Bounds, Pixels, Point, point, px, size};
-use gpui_kit::base::text::editor_host::{ColumnAlign, LeafGeometry};
+use gpui_kit::base::text::editor_host::{
+    Caret, CaretAffinity, ColumnAlign, LeafGeometry,
+};
 
 use super::{
     id::BlockId,
-    position::BlockPosition,
+    position::{Affinity, BlockPosition},
     projection::{LeafInfo, Snapshot},
 };
+
+fn caret_affinity(affinity: Affinity) -> CaretAffinity {
+    match affinity {
+        Affinity::Upstream => CaretAffinity::Upstream,
+        Affinity::Downstream => CaretAffinity::Downstream,
+    }
+}
+
+fn position_affinity(affinity: CaretAffinity) -> Affinity {
+    match affinity {
+        CaretAffinity::Upstream => Affinity::Upstream,
+        CaretAffinity::Downstream => Affinity::Downstream,
+    }
+}
 
 /// Builds the frame from what `collect_leaf_geometry` returned.
 pub(crate) fn into_frame(
@@ -122,6 +138,15 @@ impl LeafGeom {
 
     /// Top of the caret at `offset`, window coordinates.
     pub(crate) fn caret_point(&self, offset: usize) -> Point<Pixels> {
+        self.caret_point_with_affinity(offset, Affinity::Downstream)
+    }
+
+    /// Top of the caret at `offset` on the visual line named by `affinity`.
+    pub(crate) fn caret_point_with_affinity(
+        &self,
+        offset: usize,
+        affinity: Affinity,
+    ) -> Point<Pixels> {
         if self.info.atomic || self.geometry.is_none() {
             return point(
                 if offset == 0 { self.bounds.left() } else { self.bounds.right() },
@@ -131,7 +156,10 @@ impl LeafGeom {
         self.geometry
             .as_ref()
             .expect("text leaf geometry")
-            .position_for_index(self.index(offset))
+            .position_for_caret(Caret {
+                index: self.index(offset),
+                affinity: caret_affinity(affinity),
+            })
     }
 
     /// Closest model offset for a window point.
@@ -141,6 +169,23 @@ impl LeafGeom {
         }
         let geometry = self.geometry.as_ref().expect("text leaf geometry");
         geometry.index_for_position(at).min(self.info.len)
+    }
+
+    /// Closest caret position for a window point, keeping the visual line hit.
+    pub(crate) fn position_at(&self, at: Point<Pixels>) -> BlockPosition {
+        if self.info.atomic || self.geometry.is_none() {
+            return BlockPosition::new(self.info.block, self.offset_at(at));
+        }
+        let caret = self
+            .geometry
+            .as_ref()
+            .expect("text leaf geometry")
+            .caret_for_position(at);
+        BlockPosition {
+            block: self.info.block,
+            offset: caret.index.min(self.info.len),
+            affinity: position_affinity(caret.affinity),
+        }
     }
 
     /// The inline atom drawn under `at`, as its leaf byte range.
@@ -305,7 +350,7 @@ impl FrameLayout {
     pub(crate) fn caret_bounds(&self, pos: BlockPosition, width: Pixels) -> Option<Bounds<Pixels>> {
         let leaf = self.leaf(pos.block)?;
         let (line, h) = (leaf.line_height(), leaf.caret_height());
-        let mut origin = leaf.caret_point(pos.offset);
+        let mut origin = leaf.caret_point_with_affinity(pos.offset, pos.affinity);
         // GPUI centres the glyphs in the line box: so does the caret.
         origin.y += (line - h) / 2.;
         Some(Bounds::new(origin, size(width, h)))
@@ -329,7 +374,7 @@ impl FrameLayout {
         if let Some((cell, _)) = self.cell_boxes.iter().find(|(_, b)| b.contains(&at))
             && let Some(leaf) = self.leaf(*cell)
         {
-            return Some(BlockPosition::new(*cell, leaf.offset_at(at)));
+            return Some(leaf.position_at(at));
         }
         if self.leaves.is_empty() {
             return None;
@@ -398,7 +443,7 @@ impl FrameLayout {
                                 })
                         })
                     {
-                        return Some(BlockPosition::new(leaf.info.block, leaf.offset_at(at)));
+                        return Some(leaf.position_at(at));
                     }
                 }
             }
@@ -415,7 +460,7 @@ impl FrameLayout {
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
             })?;
-            return Some(BlockPosition::new(leaf.info.block, leaf.offset_at(at)));
+            return Some(leaf.position_at(at));
         }
         let last = self.leaves.len().checked_sub(1)?;
         let ix = self
@@ -424,7 +469,7 @@ impl FrameLayout {
             .min(last);
         let ix = self.nearest_in_band(ix, at.x);
         let leaf = &self.leaves[ix];
-        Some(BlockPosition::new(leaf.info.block, leaf.offset_at(at)))
+        Some(leaf.position_at(at))
     }
 
     /// Leaves side by side with `ix` (table cells in one row share a
@@ -480,7 +525,7 @@ impl FrameLayout {
     ) -> Option<BlockPosition> {
         let ix = *self.index.get(&pos.block)?;
         let leaf = &self.leaves[ix];
-        let caret = leaf.caret_point(pos.offset);
+        let caret = leaf.caret_point_with_affinity(pos.offset, pos.affinity);
         let lh = leaf.line_height();
         let y = if down {
             caret.y + lh * 1.5
@@ -489,11 +534,11 @@ impl FrameLayout {
         };
         let bounds = leaf.bounds();
         if !leaf.info.atomic && y >= bounds.top() && y < bounds.bottom() {
-            let offset = leaf.offset_at(point(x, y));
+            let next = leaf.position_at(point(x, y));
             // Code padding can still be inside the box after its last visual line.
             // A hit that maps back to the same caret must continue into the next block.
-            if offset != pos.offset {
-                return Some(BlockPosition::new(leaf.info.block, offset));
+            if next != pos {
+                return Some(next);
             }
         }
         let side_by_side = |i: usize| {
@@ -565,10 +610,7 @@ impl FrameLayout {
         } else {
             b.bottom() - next.line_height() / 2.
         };
-        Some(BlockPosition::new(
-            next.info.block,
-            next.offset_at(point(x, y)),
-        ))
+        Some(next.position_at(point(x, y)))
     }
 
     fn enter_vertical_target(&self, j: usize, x: Pixels, down: bool) -> usize {
@@ -611,7 +653,7 @@ impl FrameLayout {
     /// Start or end of the visual (soft-wrapped) line holding `pos`.
     pub(crate) fn line_edge(&self, pos: BlockPosition, end: bool) -> Option<BlockPosition> {
         let leaf = self.leaf(pos.block)?;
-        let caret = leaf.caret_point(pos.offset);
+        let caret = leaf.caret_point_with_affinity(pos.offset, pos.affinity);
         let b = leaf.bounds();
         let x = if end {
             b.right() + px(10000.)
@@ -619,7 +661,7 @@ impl FrameLayout {
             b.left() - px(1.)
         };
         let y = caret.y + leaf.line_height() / 2.;
-        Some(BlockPosition::new(pos.block, leaf.offset_at(point(x, y))))
+        Some(leaf.position_at(point(x, y)))
     }
 }
 
