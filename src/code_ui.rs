@@ -2,8 +2,8 @@
 use std::time::Duration;
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, SharedString, StyleRefinement, Styled, Subscription,
-    Task, Window, div, px,
+    IntoElement, MouseButton, ParentElement, SharedString, Styled, Subscription, Task, Window, div,
+    px,
 };
 use gpui_kit::{
     assets::IconName,
@@ -11,7 +11,9 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Icon, Sizable,
         button::{Button, ButtonVariants},
-        select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
+        select::{
+            SearchableVec, Select, SelectEvent, SelectItem, SelectState, dropdown_search_input_style,
+        },
     },
 };
 use crate::{BlockEditorState, BlockId};
@@ -161,14 +163,7 @@ pub(crate) fn header(
     let copy_editor = state.clone();
     let source_editor = state.clone();
     let theme = cx.theme();
-    let search_input_style = StyleRefinement::default()
-        .h(px(28.))
-        .px(px(8.))
-        .rounded(px(6.))
-        .bg(theme.background)
-        .border_1()
-        .border_color(theme.input)
-        .text_size(px(12.));
+    let search_input_style = dropdown_search_input_style(theme);
     let copy = Button::new(("copy", block.as_u64() as usize))
         .ghost().compact().w(px(28.)).h(px(28.))
         .icon(Icon::new(if copied { IconName::Check } else { IconName::Copy })
