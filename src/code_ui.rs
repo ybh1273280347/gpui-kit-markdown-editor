@@ -1,15 +1,14 @@
 //! Code controls belong to the rendered block, independently of hover and caret state.
 use std::time::Duration;
 use gpui::{
-    AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, SharedString, Styled, Subscription, Task, Window, div,
-    px,
+    AnyElement, App, AppContext, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, SharedString, Styled, Subscription, Task, Window, div, px,
 };
 use gpui_kit::{
     assets::IconName,
     base::text::editor_host::RenderContext,
     component::{
-        ActiveTheme as _, Icon, Sizable,
+        ActiveTheme as _, Icon, Sizable, Size,
         button::{Button, ButtonVariants},
         select::{
             SearchableVec, Select, SelectEvent, SelectItem, SelectState, dropdown_search_input_style,
@@ -41,31 +40,6 @@ impl SelectItem for Language {
     fn matches(&self, query: &str) -> bool {
         let query = query.trim().to_lowercase();
         self.token.to_lowercase().contains(&query) || self.label.to_lowercase().contains(&query)
-    }
-    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = cx.theme();
-        let show_token = !self.token.is_empty()
-            && !self.label.eq_ignore_ascii_case(&self.token);
-        let mut row = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .font_family(theme.font_family.clone())
-            .text_size(px(12.5))
-            .child(div().min_w_0().truncate().child(self.label.clone()));
-        if show_token {
-            row = row.child(
-                div()
-                    .flex_shrink_0()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_size(px(10.5))
-                    .text_color(theme.muted_foreground.opacity(0.75))
-                    .child(self.token.clone()),
-            );
-        }
-        row
     }
 }
 
@@ -163,7 +137,6 @@ pub(crate) fn header(
     let copy_editor = state.clone();
     let source_editor = state.clone();
     let theme = cx.theme();
-    let search_input_style = dropdown_search_input_style(theme);
     let copy = Button::new(("copy", block.as_u64() as usize))
         .ghost().compact().w(px(28.)).h(px(28.))
         .icon(Icon::new(if copied { IconName::Check } else { IconName::Copy })
@@ -203,38 +176,23 @@ pub(crate) fn header(
         .font_family(theme.font_family.clone())
         .border_color(theme.border.opacity(0.45));
     let header = if state.read(cx).is_fold_open(block) { header.border_b_1() } else { header };
-    let trigger_hover = theme.secondary_hover;
-    let trigger_fg = theme.foreground;
-    let trigger_muted = theme.muted_foreground;
-    let mut trigger = div()
-        .flex()
-        .items_center()
-        .h(px(24.))
-        .rounded(px(6.))
-        .px_1p5()
-        .text_color(trigger_muted);
-    if !readonly {
-        trigger = trigger
-            .cursor_pointer()
-            .hover(move |s| s.bg(trigger_hover).text_color(trigger_fg));
-    }
     header
         .block_mouse_except_scroll()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
-            trigger.child(
-                Select::new(&selector)
-                    .xsmall()
-                    .appearance(false)
-                    .w(px(128.))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .menu_width(px(204.))
-                    .menu_max_h(px(260.))
-                    .search_placeholder("搜索语言…")
-                    .search_input_style(search_input_style)
-                    .disabled(readonly),
-            ),
+            Select::new(&selector)
+                .search_input_style(dropdown_search_input_style(theme))
+                .with_size(Size::Large)
+                .w(px(196.))
+                .h(px(34.))
+                .px_3()
+                .py_0()
+                .rounded(px(8.))
+                .bg(theme.background)
+                .border_color(theme.input)
+                .text_size(theme.font_size)
+                .search_placeholder("搜索语言…")
+                .disabled(readonly),
         )
         .child(actions)
         .into_any_element()
