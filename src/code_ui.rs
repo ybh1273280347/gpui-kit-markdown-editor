@@ -2,8 +2,8 @@
 use std::time::Duration;
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, SharedString, Styled, Subscription, Task,
-    Window, div, px,
+    IntoElement, MouseButton, ParentElement, SharedString, StyleRefinement, Styled, Subscription,
+    Task, Window, div, px,
 };
 use gpui_kit::{
     assets::IconName,
@@ -161,6 +161,14 @@ pub(crate) fn header(
     let copy_editor = state.clone();
     let source_editor = state.clone();
     let theme = cx.theme();
+    let search_input_style = StyleRefinement::default()
+        .h(px(28.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .bg(theme.background)
+        .border_1()
+        .border_color(theme.input)
+        .text_size(px(12.));
     let copy = Button::new(("copy", block.as_u64() as usize))
         .ghost().compact().w(px(28.)).h(px(28.))
         .icon(Icon::new(if copied { IconName::Check } else { IconName::Copy })
@@ -229,6 +237,7 @@ pub(crate) fn header(
                     .menu_width(px(204.))
                     .menu_max_h(px(260.))
                     .search_placeholder("搜索语言…")
+                    .search_input_style(search_input_style)
                     .disabled(readonly),
             ),
         )
